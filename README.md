@@ -263,7 +263,7 @@ Config file: `~/.meet/config.json` (written by `meet model`, read with defaults 
 | `vocabularyReload` | `true` | Hot-reload the vocabulary file on change |
 | `diarizationEnabled` | `true` | Speaker diarization on the final pass |
 | `diarizationMinOverlap` | `0.3` | Below this chunk-overlap ratio, a sys entry stays "Others" |
-| `micDiarizationEnabled` | `false` | Diarize the mic channel too (in-person calls with several voices on your side); `meet speakers enroll-self` advises enabling it |
+| `micDiarizationEnabled` | `false` | Diarize the mic channel too — splits multi-voice mic recordings (in-person calls) into Me/Speaker N and folds leaked remote speech into the sys speakers' labels on speaker calls; needs `meet speakers enroll-self` |
 | `diarizationAbPass` | `false` | Run an opt-in offline-VBx diarizer A/B pass after the primary diarization, writing `diarization-ab-report.json` |
 | `analysisBin` | resolved like `captureBin` | Path to the `AudioAnalysis` binary |
 | `parakeetComparePass` | `true` | Run the Parakeet A/B pass after finalize |

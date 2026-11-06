@@ -41,7 +41,8 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 
 - **Source labels** — live, mic is `Me` and system audio is `Others`; no diarization needed.
 - **Speaker diarization** — on the final pass, system audio is concatenated and run through FluidAudio's diarizer to relabel entries as `Speaker 1`, `Speaker 2`… by first appearance. Writes `speakers.json`.
-- **Mic echo attribution** — without a headset the remote party's voice leaks through the speakers into the mic and gets labeled `Me`. After diarization, mic chunks with acoustic bleed evidence are voice-matched against the diarized speakers: confident matches are dropped as echo (when the sys text already covers the content) or relabeled `Me` → `Speaker N` when it doesn't. An enrolled self print (`meet speakers enroll-self`) protects your own overlapping speech from being relabeled.
+- **Mic echo attribution** — without a headset the remote party's voice leaks through the speakers into the mic and gets labeled `Me`. After diarization, mic chunks with acoustic bleed evidence are voice-matched against the diarized speakers: confident matches are dropped as echo (when the sys text already covers the content) or relabeled `Me` → `Speaker N` when it doesn't. An enrolled self print (`meet speakers enroll-self`) protects your own overlapping speech from being relabeled. Skipped when mic diarization already split the channel.
+- **Mic-channel diarization** (`micDiarizationEnabled`, opt-in) — splits the mic channel itself into `Me` (self print) vs remote voices whenever it carries more than one voice, not just when sys found nobody. On speaker calls the leaked remote voice adopts the sys speaker's label it overlaps (by voiceprint first, then by time-overlap), mixed chunks get split at segment level, and new voices continue the `Speaker N` numbering — a physically present guest gets their own label. Requires an enrolled self print (`meet speakers enroll-self`).
 - **Speaker rename** — `meet rename <dir> "Speaker 1" "Женя"` patches the label across `transcript*.md`, `index.md`, and `speakers.json` (idempotent).
 - **Cross-session speaker registry** (opt-in, biometric) — stores voice embeddings; cosine-matches known voices across meetings so the same person is auto-labeled.
 - **Live speaker labels** (needs the registry) — during recording, each transcribed chunk gets a cheap on-device voiceprint (`AudioAnalysis embed`, ~0.3 s on the ANE) matched against the registry: named people appear under their name in the live transcript and notch panel, unnamed known voices as `Speaker N`. Read-only against the registry; the final pass stays authoritative.
@@ -167,7 +168,7 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 | `silenceGate` | `true` | Silence gating |
 | `diarizationEnabled` | `true` | Speaker diarization |
 | `diarizationMinOverlap` | `0.3` | Diarization fallback threshold |
-| `micDiarizationEnabled` | `false` | Diarize the mic channel too (in-person calls with several voices on your side); `meet speakers enroll-self` advises enabling it |
+| `micDiarizationEnabled` | `false` | Diarize the mic channel too — splits multi-voice mic recordings (in-person calls) into Me/Speaker N and folds leaked remote speech into the sys speakers' labels on speaker calls; needs `meet speakers enroll-self` |
 | `parakeetComparePass` | `true` | Parakeet A/B pass |
 | `diarizationAbPass` | `false` | Diarizer A/B (opt-in) |
 | `opencodeIndexPass` | `false` | `index.md` generation (opt-in) |

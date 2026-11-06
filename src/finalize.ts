@@ -10,7 +10,7 @@ import { entriesFromSession, rewriteMarkdown, parseTranscriptEntries, transcript
 import { acquireFinalizerLock, releaseFinalizerLock, isActiveRecording, acquireGlobalFinalPassLock, releaseGlobalFinalPassLock, readGlobalFinalPassLock, acquireRegistryLock, releaseRegistryLock } from "./locks.js";
 import { analyzeWavFileWithSamples } from "./audio-metrics.js";
 import { readEntryRecords } from "./entries-store.js";
-import { concatSysChunks, concatMicChunks, runDiarizer, assignSpeakers, assignLabeledSpeakers, relabelSegments, cleanupSysConcat, cleanupMicConcat, buildSpeakerLabelMap, buildEmbeddingsByLabel, type DiarSegment } from "./diarization.js";
+import { concatSysChunks, concatMicChunks, runDiarizer, assignSpeakers, assignLabeledSpeakers, relabelSegments, cleanupSysConcat, cleanupMicConcat, buildSpeakerLabelMap, buildEmbeddingsByLabel, computeChunkOffsets, mergeMicClustersWithSys, type DiarSegment, type ChunkOffset } from "./diarization.js";
 import { runDiarizationAbPass } from "./diarization-ab.js";
 import { computeTalkTime } from "./talk-time.js";
 import type { TalkTimeStats } from "./talk-time.js";
@@ -20,7 +20,7 @@ import { runParakeetPass } from "./parakeet-pass.js";
 import { appendPostFinalizeNote } from "./summary.js";
 import { runOpencodeIndex } from "./opencode.js";
 import { makeDeadline, throttleHold, type PressureSensor } from "./system-monitor.js";
-import { loadRegistry, saveRegistry, applyRegistryToSpeakers, appendMatchesLog, matchesLogPath, matchSelf, registerSpeaker, type SpeakerBackend } from "./speaker-registry.js";
+import { loadRegistry, saveRegistry, applyRegistryToSpeakers, appendMatchesLog, matchesLogPath, matchSelf, registerSpeaker, centroidsOf, cosineSimilarity, type SpeakerBackend } from "./speaker-registry.js";
 
 // Re-applies the registry's display-name overrides to the Talk Time footer
 // rows. `computeTalkTime` reads canonical "Speaker N" labels off the segments
@@ -514,23 +514,69 @@ interface MicDiarizationOutcome {
   labelOverrides: Map<string, string>;
 }
 
-// Diarizes the mic channel when sys diarization found nobody — the signature
-// of a call that never went through this Mac (e.g. a phone call on speaker):
-// both the user and the other party land entirely on the mic channel, and
-// without this step every mic entry defaults to "Me" (assembler.ts). Splits
-// mic clusters into "Me" (matched against an isSelf-flagged registry
-// voiceprint) vs. "Speaker N" (matched/registered like sys speakers, same
-// cross-session registry). Bootstraps the self voiceprint automatically the
-// first time a normal (single-voice) mic channel is diarized — `meet speakers
-// enroll-self` is the on-demand path. Mutates `speakersRecord` in place with
-// the same shape the sys path writes, so `meet rename` / `meet speakers
-// suggest` work on mic-derived speakers for free. Fails open: any error
-// leaves entries unmodified, mirrors runDiarizationStep.
+// Real-world failure (2026-11-05_17-14): the sys tap recorded ~40 audible
+// chunks for a 50-minute call but whisper transcribed exactly one line and
+// the diarizer found 0 speakers — the call app was playing to an output
+// device other than the tapped default output, so the entire dialogue only
+// existed on the mic channel and landed under "Me". That session is otherwise
+// indistinguishable from a healthy one in the output, so surface it loudly.
+export function warnSysChannelDead(
+  session: Session,
+  config: Config,
+  entries: TranscriptEntry[],
+  storedRecords: EntryRecord[],
+  speakersRecord: Record<string, unknown>,
+  warn: (msg: string) => void,
+): void {
+  if (session.mode !== "full") return;
+
+  const sysRecords = storedRecords.filter((r) => r.source === "sys");
+  if (sysRecords.length < 10) return;
+  const audible = sysRecords.filter((r) => r.rmsDb >= config.sysRmsThresholdDb).length;
+  if (audible < 5) return;
+
+  const textEntries = entries.filter((e) => e.source === "sys" && e.text).length;
+  if (textEntries >= 3) return;
+
+  warn(
+    `System audio channel is effectively empty: ${sysRecords.length} chunks captured, ${audible} audible, ` +
+    `but only ${textEntries} produced text. The call app is probably playing to a device other than the ` +
+    `default output (the process tap follows the default output) — check the app's output device setting. ` +
+    `The transcript relies on mic-channel attribution for this meeting.`,
+  );
+  speakersRecord.sysHealth = {
+    chunks: sysRecords.length,
+    audible,
+    textEntries,
+    note: "sys channel captured audio but produced almost no text — likely a non-default output device",
+  };
+}
+
+// Diarizes the mic channel. Historically this ran only when sys diarization
+// found nobody — the signature of a call that never went through this Mac
+// (e.g. a phone call on speaker): both the user and the other party land
+// entirely on the mic channel, and without this step every mic entry defaults
+// to "Me" (assembler.ts). Now it also runs when sys DID find speakers: the
+// mic channel of a no-headset call carries the user's voice plus the remote
+// party's bleed, and whole-chunk mic-echo attribution can't split the mixed
+// chunks. mergeMicClustersWithSys folds mic clusters into the sys label space
+// (self print -> "Me", bleed cluster -> the sys speaker it overlaps, anything
+// else -> fresh "Speaker N"), so both channels share one numbering.
+// Splits mic clusters into "Me" (matched against an isSelf-flagged registry
+// voiceprint) vs. "Speaker N" (fresh labels registered cross-session like sys
+// speakers, same cross-session registry). Bootstraps the self voiceprint
+// automatically the first time a normal (single-voice) mic channel is
+// diarized — `meet speakers enroll-self` is the on-demand path. Mutates
+// `speakersRecord` in place with the same shape the sys path writes, so
+// `meet rename` / `meet speakers suggest` work on mic-derived speakers for
+// free. Fails open: any error leaves entries unmodified, mirrors
+// runDiarizationStep.
 export async function runMicDiarizationStep(
   session: Session,
   config: Config,
   entries: TranscriptEntry[],
-  sysSegmentCount: number,
+  sysSegments: DiarSegment[],
+  sysCentroids: Map<string, number[]>,
   speakersRecord: Record<string, unknown>,
   warn: (msg: string) => void,
   log: (msg: string) => void,
@@ -539,10 +585,6 @@ export async function runMicDiarizationStep(
   const none: MicDiarizationOutcome = { entries, micDiarSegments: [], labelOverrides: new Map() };
 
   if (!config.diarizationEnabled || !config.micDiarizationEnabled || !config.speakerRegistryEnabled) return none;
-  // Sys already found real speakers this meeting — a genuine multi-party call
-  // through this Mac. Splitting mic too would need a second numbering space;
-  // out of scope, and mic already correctly holds only the user in that case.
-  if (sysSegmentCount > 0) return none;
 
   const analysisBin = resolveAnalysisBin(config);
   if (!existsSync(analysisBin)) return none;
@@ -579,13 +621,24 @@ export async function runMicDiarizationStep(
       const registry = loadRegistry(config.speakerRegistryPath);
 
       if (rawIds.length === 1) {
-        // Whole mic channel is one voice — safe ground truth for "me".
+        // Whole mic channel is one voice — safe ground truth for "me" only if
+        // that voice isn't already known as a remote speaker. A meeting where
+        // the user never spoke and the remote party's bleed dominated the mic
+        // would otherwise enroll the remote voice as self and poison every
+        // later self match.
         const emb = rawEmbeddings[rawIds[0]];
         if (Array.isArray(emb) && emb.length > 0) {
           const existing = matchSelf(emb, registry, threshold, backend);
           if (existing) {
             existing.speaker.matchCount += 1;
           } else if (!registry.speakers.some((s) => s.isSelf && s.backend === backend && !s.quarantined)) {
+            const knownRemote = registry.speakers.some(
+              (s) => !s.isSelf && !s.quarantined && centroidsOf(s).some((c) => cosineSimilarity(emb, c) >= threshold),
+            );
+            if (knownRemote) {
+              warn("Mic channel is dominated by a voice already registered as a remote speaker — not enrolling it as self, keeping all mic entries as \"Me\"");
+              return none;
+            }
             registerSpeaker(emb, session.id, registry, backend, () => new Date(), true);
             log("Enrolled self voice from this meeting's mic channel");
           }
@@ -613,33 +666,37 @@ export async function runMicDiarizationStep(
         return none;
       }
 
-      // Relabel: self ids -> "Me"; everyone else -> "Speaker N" by first
-      // appearance in time (self ids don't consume the counter).
-      const sorted = [...rawSegments].sort((a, b) => a.start - b.start);
-      const rawToLabel = new Map<string, string>();
-      let otherCounter = 0;
-      for (const seg of sorted) {
-        if (rawToLabel.has(seg.speaker)) continue;
-        if (selfRawIds.has(seg.speaker)) {
-          rawToLabel.set(seg.speaker, "Me");
-        } else {
-          otherCounter += 1;
-          rawToLabel.set(seg.speaker, `Speaker ${otherCounter}`);
-        }
-      }
-
+      // Relabel: self ids -> "Me"; bleed clusters adopt the sys speaker they
+      // voice-match or time-overlap; anything else gets a fresh "Speaker N"
+      // continuing after the sys numbering (mergeMicClustersWithSys doc for
+      // the decision order).
+      const sysOffsets = await computeChunkOffsets(session.sessionDir, "sys").catch(() => new Map<number, ChunkOffset>());
+      const merge = mergeMicClustersWithSys({
+        segments: rawSegments,
+        embeddings: rawEmbeddings,
+        micOffsets: offsets,
+        sysOffsets,
+        sysSegments,
+        sysCentroids,
+        selfRawIds,
+        voiceThreshold: threshold,
+      });
+      const rawToLabel = merge.labelByRaw;
       const relabeledSegments: DiarSegment[] = rawSegments.map((s) => ({ ...s, speaker: rawToLabel.get(s.speaker)! }));
       let micEntries = assignLabeledSpeakers(entries, relabeledSegments, offsets, config.diarizationMinOverlap);
 
-      // Cross-session registry naming for the "other" clusters only, excluding
-      // self entries from the matching pool (defense in depth).
+      // Cross-session registry naming for the FRESH mic clusters only.
+      // Adopted labels were already matched/registered by the sys pass with
+      // clean embeddings — re-running them here with bleed-degraded mic
+      // centroids would double-update (or duplicate) the same global voice.
+      // Self entries stay excluded from the matching pool (defense in depth).
       const selfRegistryIds = new Set(registry.speakers.filter((s) => s.isSelf).map((s) => s.id));
       const otherEmbeddingsByLabel = new Map<string, number[]>();
       for (const rawId of rawIds) {
         if (selfRawIds.has(rawId)) continue;
         const emb = rawEmbeddings[rawId];
         const label = rawToLabel.get(rawId);
-        if (label && Array.isArray(emb) && emb.length > 0) otherEmbeddingsByLabel.set(label, emb);
+        if (label && merge.freshLabels.has(label) && Array.isArray(emb) && emb.length > 0) otherEmbeddingsByLabel.set(label, emb);
       }
 
       let labelOverrides = new Map<string, string>();
@@ -658,22 +715,39 @@ export async function runMicDiarizationStep(
           );
           const speakerNames: Record<string, string> = {};
           for (const [label, name] of labelOverrides) speakerNames[label] = name;
-          speakersRecord.speakerNames = speakerNames;
+          const existingNames = (speakersRecord.speakerNames as Record<string, string> | undefined) ?? {};
+          speakersRecord.speakerNames = { ...existingNames, ...speakerNames };
         }
 
         const speakerRegistryRecord: Record<string, { globalSpeakerId: string; matchedName: string | null; score: number }> = {};
         for (const [label, meta] of applied.speakerMeta) {
           speakerRegistryRecord[label] = { globalSpeakerId: meta.globalSpeakerId, matchedName: meta.matchedName, score: meta.score };
         }
-        speakersRecord.speakerRegistry = speakerRegistryRecord;
+        // Merge over the sys pass's record — both channels write the same
+        // field, and an overwrite here would drop the sys speakers' entries.
+        const existingRegistryRecord = (speakersRecord.speakerRegistry as
+          | Record<string, { globalSpeakerId: string; matchedName: string | null; score: number }>
+          | undefined) ?? {};
+        speakersRecord.speakerRegistry = { ...existingRegistryRecord, ...speakerRegistryRecord };
       }
 
       await saveRegistry(registry, config.speakerRegistryPath);
 
       // Same shape runDiarizationStep writes for sys, so meet rename / meet
       // speakers suggest work uniformly regardless of which channel split.
-      speakersRecord.diarization = { ok: true, speakerCount: rawToLabel.size };
-      speakersRecord.segments = relabeledSegments;
+      // When sys already recorded speakers, its diarization/segments records
+      // stand — mic segments append to them (mic-echo.ts appends the same way,
+      // and consumers already tolerate the mixed sys/mic timelines).
+      const sysFoundSpeakers = sysSegments.length > 0;
+      if (!sysFoundSpeakers) {
+        speakersRecord.diarization = { ok: true, speakerCount: rawToLabel.size };
+        speakersRecord.segments = relabeledSegments;
+      } else {
+        const recordedSegments = speakersRecord.segments as DiarSegment[] | undefined;
+        speakersRecord.segments = Array.isArray(recordedSegments)
+          ? [...recordedSegments, ...relabeledSegments]
+          : relabeledSegments;
+      }
       // Merge with (not replace) sys diarization's entryAssignments — both run
       // in the same finalize pass, and each covers only its own channel. Keying
       // by chunkIndex alone previously let a mic assignment overwrite a sys
@@ -997,7 +1071,7 @@ export async function finalizeSession(
         const { entries: diarizedEntries, segments, speakersRecord, labelOverrides, embeddingsByLabel } = await runDiarizationStep(session, config, entries, warn, log);
         entries = diarizedEntries;
 
-        const micOutcome = await runMicDiarizationStep(session, config, entries, segments.length, speakersRecord, warn, log);
+        const micOutcome = await runMicDiarizationStep(session, config, entries, segments, embeddingsByLabel, speakersRecord, warn, log);
         entries = micOutcome.entries;
 
         // Mic-channel echo attribution: no-headset calls leak the remote party
@@ -1005,15 +1079,22 @@ export async function finalizeSession(
         // Voice-matches the surviving mic chunks against the sys speakers and
         // drops (sys text already covers it) or relabels them into the same
         // "Speaker N" space. No-ops unless sys diarization found speakers.
-        const echoOutcome = await runMicEchoAttributionStep(
-          session, config, entries, embeddingsByLabel, labelOverrides,
-          echoCorrelatedMicIndices, storedRmsMap, speakersRecord, warn, log,
-          droppedEchoKeys,
-        );
+        // Skipped when mic diarization just split the channel — its segment-
+        // level labels already cover those chunks, and a second attribution
+        // pass over the same entries would double-act on them.
+        const echoOutcome = micOutcome.micDiarSegments.length > 0
+          ? { entries, micSegments: [], relabeled: 0, dropped: 0, attributedKeys: new Set<string>() }
+          : await runMicEchoAttributionStep(
+            session, config, entries, embeddingsByLabel, labelOverrides,
+            echoCorrelatedMicIndices, storedRmsMap, speakersRecord, warn, log,
+            droppedEchoKeys,
+          );
         entries = echoOutcome.entries;
 
+        warnSysChannelDead(session, config, entries, storedRecords, speakersRecord, warn);
+
         const talkTimeDiarSegments = micOutcome.micDiarSegments.length > 0
-          ? micOutcome.micDiarSegments
+          ? [...segments, ...micOutcome.micDiarSegments]
           : echoOutcome.micSegments.length > 0
             ? [...segments, ...echoOutcome.micSegments]
             : segments;

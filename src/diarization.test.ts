@@ -4,7 +4,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { concatSysChunks, concatMicChunks, assignSpeakers, assignLabeledSpeakers, parseDiarizeOutput, buildSpeakerLabelMap, buildEmbeddingsByLabel, type DiarSegment, type ChunkOffset } from "./diarization.js";
+import { concatSysChunks, concatMicChunks, assignSpeakers, assignLabeledSpeakers, parseDiarizeOutput, buildSpeakerLabelMap, buildEmbeddingsByLabel, computeChunkOffsets, mergeMicClustersWithSys, type DiarSegment, type ChunkOffset } from "./diarization.js";
 import { makeSineWav, makeSilentWav, readPcmSamples } from "./audio-metrics.js";
 import type { TranscriptEntry } from "./types.js";
 
@@ -312,5 +312,169 @@ describe("buildEmbeddingsByLabel", () => {
     const byLabel = buildEmbeddingsByLabel(segments, embeddings);
     assert.equal(byLabel.size, 1);
     assert.deepEqual(byLabel.get("Speaker 1"), [0.1]);
+  });
+});
+
+describe("computeChunkOffsets", () => {
+  let testDir: string;
+
+  beforeEach(() => {
+    testDir = join(tmpdir(), `meet-test-chunk-offsets-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(testDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    try { rmSync(testDir, { recursive: true, force: true }); } catch {}
+  });
+
+  it("matches concat offsets without building the concat wav", async () => {
+    writeFileSync(join(testDir, "sys-001.wav"), makeSineWav(440, 16000)); // 1s
+    writeFileSync(join(testDir, "sys-003.wav"), makeSineWav(440, 8000)); // 0.5s
+
+    const offsets = await computeChunkOffsets(testDir, "sys");
+
+    assert.deepStrictEqual(offsets.get(1), { start: 0, end: 1 });
+    assert.deepStrictEqual(offsets.get(3), { start: 1, end: 1.5 });
+    assert.equal(offsets.has(2), false);
+  });
+});
+
+describe("mergeMicClustersWithSys", () => {
+  // 4 chunks of 30s per channel, no missing indices: chunk i -> [30i, 30(i+1)]
+  const micOffsets = new Map<number, ChunkOffset>();
+  const sysOffsets = new Map<number, ChunkOffset>();
+  for (let i = 0; i < 4; i++) {
+    micOffsets.set(i, { start: i * 30, end: (i + 1) * 30 });
+    sysOffsets.set(i, { start: i * 30, end: (i + 1) * 30 });
+  }
+
+  const unit = (i: number): number[] => {
+    const v = new Array(256).fill(0);
+    v[i] = 1;
+    return v;
+  };
+
+  it("labels self clusters as Me before anything else", () => {
+    const result = mergeMicClustersWithSys({
+      segments: [{ start: 0, end: 60, speaker: "1" }],
+      embeddings: { "1": unit(0) },
+      micOffsets,
+      sysOffsets,
+      sysSegments: [{ start: 0, end: 30, speaker: "Speaker 1" }],
+      sysCentroids: new Map([["Speaker 1", unit(0)]]),
+      selfRawIds: new Set(["1"]),
+      voiceThreshold: 0.75,
+    });
+    assert.equal(result.labelByRaw.get("1"), "Me");
+    assert.equal(result.adoptedLabels.size, 0);
+  });
+
+  it("adopts a sys label by voiceprint when the cluster centroid matches cleanly", () => {
+    const result = mergeMicClustersWithSys({
+      segments: [{ start: 0, end: 60, speaker: "2" }],
+      embeddings: { "2": unit(3) },
+      micOffsets,
+      sysOffsets,
+      sysSegments: [
+        { start: 0, end: 30, speaker: "Speaker 1" },
+        { start: 30, end: 60, speaker: "Speaker 2" },
+      ],
+      sysCentroids: new Map([["Speaker 1", unit(3)], ["Speaker 2", unit(4)]]),
+      selfRawIds: new Set(),
+      voiceThreshold: 0.75,
+    });
+    assert.equal(result.labelByRaw.get("2"), "Speaker 1");
+    assert.ok(result.adoptedLabels.has("Speaker 1"));
+  });
+
+  it("falls through an ambiguous voiceprint to time-overlap adoption", () => {
+    // Cluster centroid sits exactly between two sys centroids -> inconclusive
+    // by voice, but its span sits entirely inside Speaker 1's playback.
+    const mixed = unit(3).map((x, i) => (i === 4 ? x : x * 0.5));
+    const result = mergeMicClustersWithSys({
+      segments: [{ start: 0, end: 60, speaker: "2" }],
+      embeddings: { "2": mixed },
+      micOffsets,
+      sysOffsets,
+      sysSegments: [
+        { start: 0, end: 60, speaker: "Speaker 1" },
+        { start: 60, end: 120, speaker: "Speaker 2" },
+      ],
+      sysCentroids: new Map([["Speaker 1", unit(3)], ["Speaker 2", unit(4)]]),
+      selfRawIds: new Set(),
+      voiceThreshold: 0.75,
+    });
+    assert.equal(result.labelByRaw.get("2"), "Speaker 1");
+  });
+
+  it("adopts a sys label by time-overlap when the cluster speaks only during that speaker", () => {
+    const result = mergeMicClustersWithSys({
+      segments: [{ start: 0, end: 60, speaker: "3" }],
+      embeddings: { "3": new Array(256).fill(0.01) },
+      micOffsets,
+      sysOffsets,
+      sysSegments: [{ start: 0, end: 60, speaker: "Speaker 1" }],
+      sysCentroids: new Map([["Speaker 1", unit(0)]]),
+      selfRawIds: new Set(),
+      voiceThreshold: 0.75,
+    });
+    assert.equal(result.labelByRaw.get("3"), "Speaker 1");
+  });
+
+  it("gives a fresh label to a cluster that only partially overlaps sys speech", () => {
+    // Crosstalk guard: a voice on the mic for a full minute while the sys
+    // speaker is audible for only a quarter of it is not that speaker's bleed.
+    const result = mergeMicClustersWithSys({
+      segments: [{ start: 0, end: 60, speaker: "2" }],
+      embeddings: { "2": new Array(256).fill(0.02) },
+      micOffsets,
+      sysOffsets,
+      sysSegments: [{ start: 0, end: 15, speaker: "Speaker 1" }],
+      sysCentroids: new Map([["Speaker 1", unit(0)]]),
+      selfRawIds: new Set(),
+      voiceThreshold: 0.75,
+    });
+    assert.equal(result.labelByRaw.get("2"), "Speaker 2");
+    assert.ok(result.freshLabels.has("Speaker 2"));
+  });
+
+  it("continues fresh numbering after the highest sys speaker number", () => {
+    const result = mergeMicClustersWithSys({
+      segments: [
+        { start: 0, end: 30, speaker: "1" },
+        { start: 90, end: 120, speaker: "2" },
+      ],
+      embeddings: { "1": new Array(256).fill(0.03), "2": new Array(256).fill(0.04) },
+      micOffsets,
+      sysOffsets,
+      sysSegments: [
+        { start: 0, end: 30, speaker: "Speaker 1" },
+        { start: 30, end: 60, speaker: "Speaker 2" },
+      ],
+      sysCentroids: new Map([["Speaker 1", unit(0)], ["Speaker 2", unit(1)]]),
+      selfRawIds: new Set(["1"]),
+      voiceThreshold: 0.75,
+    });
+    assert.equal(result.labelByRaw.get("1"), "Me");
+    assert.equal(result.labelByRaw.get("2"), "Speaker 3");
+  });
+
+  it("with no sys segments, numbers fresh clusters from 1 (old sys-dead behavior)", () => {
+    const result = mergeMicClustersWithSys({
+      segments: [
+        { start: 0, end: 60, speaker: "1" },
+        { start: 60, end: 120, speaker: "2" },
+      ],
+      embeddings: { "1": unit(5), "2": unit(6) },
+      micOffsets,
+      sysOffsets,
+      sysSegments: [],
+      sysCentroids: new Map(),
+      selfRawIds: new Set(["1"]),
+      voiceThreshold: 0.75,
+    });
+    assert.equal(result.labelByRaw.get("1"), "Me");
+    assert.equal(result.labelByRaw.get("2"), "Speaker 1");
+    assert.equal(result.adoptedLabels.size, 0);
   });
 });

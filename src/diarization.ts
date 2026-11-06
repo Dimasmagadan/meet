@@ -7,7 +7,7 @@ import { resolveAnalysisBin } from "./storage.js";
 import { makeWavHeader } from "./audio-metrics.js";
 import { applyQoS } from "./process-priority.js";
 import { chunkFileRegex, sortChunkFilenames } from "./regex-utils.js";
-import { isValidEmbedding } from "./speaker-registry.js";
+import { AMBIGUITY_MARGIN, cosineSimilarity, isValidEmbedding } from "./speaker-registry.js";
 
 const SAMPLE_RATE = 16000;
 const WAV_HEADER_SIZE = 44;
@@ -294,4 +294,225 @@ export function assignLabeledSpeakers(
 ): TranscriptEntry[] {
   if (segments.length === 0) return entries;
   return assignSpeakersCore(entries, segments, offsets, minOverlapRatio, "mic", (raw) => raw);
+}
+
+// Chunk-position map without the concat: reads only each chunk's 44-byte WAV
+// header and applies the same truncated-copy rule as copyWavData, so the
+// offsets match what concatChunksImpl would compute. Used when one channel's
+// concat timeline is needed but its WAV was already built and deleted (sys
+// diarization runs first and cleans up sys-concat.wav before the mic step).
+export async function computeChunkOffsets(
+  sessionDir: string,
+  prefix: "sys" | "mic",
+): Promise<Map<number, ChunkOffset>> {
+  const files = await readdir(sessionDir);
+  const chunkFiles = sortChunkFilenames(files.filter((f) => chunkFileRegex(prefix).test(f)));
+
+  const offsets = new Map<number, ChunkOffset>();
+  const indexRe = chunkFileRegex(prefix, true);
+  let cursorSeconds = 0;
+  for (const file of chunkFiles) {
+    const match = indexRe.exec(file);
+    if (!match) continue;
+    const durationSeconds = await wavDataSeconds(join(sessionDir, file));
+    if (durationSeconds <= 0) continue;
+    const index = parseInt(match[1], 10);
+    offsets.set(index, { start: cursorSeconds, end: cursorSeconds + durationSeconds });
+    cursorSeconds += durationSeconds;
+  }
+  return offsets;
+}
+
+async function wavDataSeconds(filePath: string): Promise<number> {
+  const header = Buffer.alloc(WAV_HEADER_SIZE);
+  const fh = await open(filePath, "r");
+  try {
+    const { bytesRead } = await fh.read(header, 0, WAV_HEADER_SIZE, 0);
+    if (bytesRead < WAV_HEADER_SIZE) return 0;
+    const dataSize = header.readUInt32LE(40);
+    if (dataSize <= 0) return 0;
+    const { size } = await fh.stat();
+    const copyBytes = Math.max(0, Math.min(dataSize, size - WAV_HEADER_SIZE));
+    return copyBytes / 2 / SAMPLE_RATE;
+  } finally {
+    await fh.close();
+  }
+}
+
+// Fraction of a mic cluster's own speaking time that must fall inside one sys
+// speaker's segments before the cluster is treated as that speaker's bleed.
+// Below it the cluster gets a fresh label: a physically present guest talks
+// on the mic without ever playing through the speakers.
+const MIC_SYS_OVERLAP_ADOPT = 0.5;
+
+export interface MicClusterMergeInput {
+  // Mic-channel diarizer segments carrying RAW cluster ids ("1", "2", ...).
+  segments: DiarSegment[];
+  // Raw cluster id -> centroid embedding (from the same diarizer run).
+  embeddings: Record<string, number[]>;
+  // Chunk position maps of both channels, same timeline conventions as
+  // concatChunksImpl. The mic segments live on the mic timeline; sys segments
+  // on the sys timeline — same-index chunks bridge the two.
+  micOffsets: Map<number, ChunkOffset>;
+  sysOffsets: Map<number, ChunkOffset>;
+  // Sys-channel diarization result, canonical "Speaker N" labels.
+  sysSegments: DiarSegment[];
+  // Canonical sys label -> clean centroid (sys diarization embeddings).
+  sysCentroids: Map<string, number[]>;
+  // Raw mic cluster ids whose centroid matched the enrolled self print.
+  selfRawIds: Set<string>;
+  // Cosine bar for adopting a sys label by voiceprint (speakerMatchThreshold).
+  voiceThreshold: number;
+  overlapThreshold?: number;
+}
+
+export interface MicClusterMergeResult {
+  // Raw cluster id -> final label ("Me", adopted "Speaker N", or fresh
+  // "Speaker N" continuing after the highest sys number).
+  labelByRaw: Map<string, string>;
+  // Labels adopted from the sys numbering (registry already matched those —
+  // the caller must not re-register the bleed-degraded mic cluster against
+  // the same global voice).
+  adoptedLabels: Set<string>;
+  // Fresh mic-only labels (registered cross-session like the sys-dead path).
+  freshLabels: Set<string>;
+}
+
+// Merges mic-channel diarizer clusters into the label space of a sys
+// diarization that already found speakers. Decision per cluster, in order:
+//
+//   1. self print match -> "Me" (the mic path is clean for the user's own
+//      voice; a self match is ground truth).
+//   2. voiceprint adoption — cosine to a sys label's clean centroid above
+//      `voiceThreshold` with a clear margin over the runner-up.
+//   3. time-overlap adoption — the cluster speaks almost exclusively while
+//      one sys speaker's segments play (bridged through same-index chunks).
+//      This is the deterministic signal for bleed: the sys audio is exactly
+//      what the speakers played, so a non-self voice audible on the mic only
+//      during that playback is that speaker leaking in.
+//   4. otherwise a fresh "Speaker N" (physically present guest, or a voice
+//      neither signal can place).
+//
+// With `sysSegments` empty the sys-dependent branches never fire and every
+// non-self cluster gets a fresh number from 1 — the pre-merge (sys-dead)
+// numbering, so this one function covers both gating cases.
+export function mergeMicClustersWithSys(input: MicClusterMergeInput): MicClusterMergeResult {
+  const { segments, embeddings, micOffsets, sysOffsets, sysSegments, sysCentroids, selfRawIds, voiceThreshold } = input;
+  const overlapThreshold = input.overlapThreshold ?? MIC_SYS_OVERLAP_ADOPT;
+
+  const firstAppearance = new Map<string, number>();
+  for (const seg of [...segments].sort((a, b) => a.start - b.start || a.speaker.localeCompare(b.speaker, undefined, { numeric: true }))) {
+    if (!firstAppearance.has(seg.speaker)) firstAppearance.set(seg.speaker, firstAppearance.size);
+  }
+
+  let maxSysNumber = 0;
+  for (const seg of sysSegments) {
+    const n = canonicalSpeakerNumber(seg.speaker);
+    if (n !== Number.MAX_SAFE_INTEGER) maxSysNumber = Math.max(maxSysNumber, n);
+  }
+
+  const segmentsByRaw = new Map<string, DiarSegment[]>();
+  for (const seg of segments) {
+    const list = segmentsByRaw.get(seg.speaker) ?? [];
+    list.push(seg);
+    segmentsByRaw.set(seg.speaker, list);
+  }
+
+  const sysSegmentsByLabel = new Map<string, DiarSegment[]>();
+  for (const seg of sysSegments) {
+    const list = sysSegmentsByLabel.get(seg.speaker) ?? [];
+    list.push(seg);
+    sysSegmentsByLabel.set(seg.speaker, list);
+  }
+
+  const labelByRaw = new Map<string, string>();
+  const adoptedLabels = new Set<string>();
+  const freshLabels = new Set<string>();
+  let freshCounter = maxSysNumber;
+
+  for (const [rawId] of [...firstAppearance.entries()].sort((a, b) => a[1] - b[1])) {
+    if (selfRawIds.has(rawId)) {
+      labelByRaw.set(rawId, "Me");
+      continue;
+    }
+
+    // 2. Voiceprint adoption against the clean sys centroids.
+    const centroid = embeddings[rawId];
+    if (Array.isArray(centroid) && isValidEmbedding(centroid) && sysCentroids.size > 0) {
+      const ranked = [...sysCentroids.entries()]
+        .filter(([, c]) => isValidEmbedding(c))
+        .map(([label, c]) => ({ label, score: cosineSimilarity(centroid, c) }))
+        .sort((a, b) => b.score - a.score || a.label.localeCompare(b.label, undefined, { numeric: true }));
+      const best = ranked[0];
+      const second = ranked[1] ?? null;
+      if (best && best.score >= voiceThreshold && (!second || best.score - second.score >= AMBIGUITY_MARGIN)) {
+        labelByRaw.set(rawId, best.label);
+        adoptedLabels.add(best.label);
+        continue;
+      }
+    }
+
+    // 3. Time-overlap adoption: speak-along-bleed lands almost entirely
+    // inside the sys speaker's playback window.
+    const clusterSegments = segmentsByRaw.get(rawId) ?? [];
+    let total = 0;
+    const overlapByLabel = new Map<string, number>();
+    for (const seg of clusterSegments) {
+      total += Math.max(0, seg.end - seg.start);
+      const sysWindow = bridgeMicSegmentToSys(seg, micOffsets, sysOffsets);
+      if (!sysWindow) continue;
+      for (const [label, sysSegs] of sysSegmentsByLabel) {
+        for (const sysSeg of sysSegs) {
+          const overlap = Math.min(sysWindow.end, sysSeg.end) - Math.max(sysWindow.start, sysSeg.start);
+          if (overlap <= 0) continue;
+          overlapByLabel.set(label, (overlapByLabel.get(label) ?? 0) + overlap);
+        }
+      }
+    }
+    if (total > 0 && overlapByLabel.size > 0) {
+      const ranked = [...overlapByLabel.entries()]
+        .map(([label, seconds]) => ({ label, seconds }))
+        .sort((a, b) => b.seconds - a.seconds || a.label.localeCompare(b.label, undefined, { numeric: true }));
+      const best = ranked[0];
+      const second = ranked[1] ?? null;
+      const marginSeconds = AMBIGUITY_MARGIN * total;
+      if (
+        best.seconds / total >= overlapThreshold
+        && (!second || best.seconds - second.seconds >= marginSeconds)
+      ) {
+        labelByRaw.set(rawId, best.label);
+        adoptedLabels.add(best.label);
+        continue;
+      }
+    }
+
+    // 4. Fresh label, continuing after the sys numbering.
+    freshCounter += 1;
+    const label = `Speaker ${freshCounter}`;
+    labelByRaw.set(rawId, label);
+    freshLabels.add(label);
+  }
+
+  return { labelByRaw, adoptedLabels, freshLabels };
+}
+
+// Maps a mic-timeline segment to the sys-timeline window covering the same
+// wall-clock span, via the sys offsets of the mic chunk indices it touches.
+// Missing indices on either side are skipped (concatChunksImpl's same rule);
+// no sys chunk at all in range -> null (no overlap evidence).
+function bridgeMicSegmentToSys(
+  seg: DiarSegment,
+  micOffsets: Map<number, ChunkOffset>,
+  sysOffsets: Map<number, ChunkOffset>,
+): { start: number; end: number } | null {
+  let start = Infinity;
+  let end = -Infinity;
+  for (const [index, range] of micOffsets) {
+    if (Math.min(range.end, seg.end) - Math.max(range.start, seg.start) <= 0) continue;
+    const sysRange = sysOffsets.get(index);
+    if (!sysRange) continue;
+    start = Math.min(start, sysRange.start);
+    end = Math.max(end, sysRange.end);
+  }
+  return end > start ? { start, end } : null;
 }

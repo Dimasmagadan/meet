@@ -698,7 +698,13 @@ async function runDoctor(mode: "mic" | "full") {
     const live = config.liveSpeakerLabels
       ? `live labels on (threshold ${config.liveSpeakerMatchThreshold})`
       : "live labels off";
-    console.log(chalk.green(`speaker registry: enabled (${active} active, ${registry.speakers.length} total) @ ${expandPath(config.speakerRegistryPath)}, match threshold ${config.speakerMatchThreshold}, ${live}`));
+    const selfPrint = registry.speakers.some((s) => s.isSelf && !s.quarantined)
+      ? "self print enrolled"
+      : "no self print (run `meet speakers enroll-self` to split \"Me\" from bleed on mic-channel meetings)";
+    const micDiar = config.micDiarizationEnabled
+      ? "mic diarization on"
+      : "mic diarization off (micDiarizationEnabled: true splits a mic-only dialogue into Me/Speaker N)";
+    console.log(chalk.green(`speaker registry: enabled (${active} active, ${registry.speakers.length} total) @ ${expandPath(config.speakerRegistryPath)}, match threshold ${config.speakerMatchThreshold}, ${live}, ${selfPrint}, ${micDiar}`));
   } else {
     console.log(chalk.yellow("speaker registry: disabled (set speakerRegistryEnabled: true in ~/.meet/config.json) — also gates live speaker labels"));
   }

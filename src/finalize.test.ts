@@ -13,6 +13,7 @@ import { makeSilentWav, makeSineWav } from "./audio-metrics.js";
 import { DEFAULT_CONFIG } from "./types.js";
 import type { EntryRecord, TranscriptEntry, Session, Config } from "./types.js";
 import type { TalkTimeStats } from "./talk-time.js";
+import type { DiarSegment } from "./diarization.js";
 
 test("buildBaseResults", async (t) => {
   await t.test("stored entries.jsonl text is used when nothing else has it", () => {
@@ -363,7 +364,7 @@ test("runMicDiarizationStep", async (t) => {
     try {
       const session = makeSession(sessionDir);
       const config: Config = { ...DEFAULT_CONFIG, speakerRegistryEnabled: true };
-      const result = await runMicDiarizationStep(session, config, entries, 0, {}, noop, noop);
+      const result = await runMicDiarizationStep(session, config, entries, [], new Map(), {}, noop, noop);
       assert.deepStrictEqual(result.entries, entries);
       assert.deepStrictEqual(result.micDiarSegments, []);
     } finally {
@@ -376,19 +377,25 @@ test("runMicDiarizationStep", async (t) => {
     try {
       const session = makeSession(sessionDir);
       const config: Config = { ...DEFAULT_CONFIG, micDiarizationEnabled: true };
-      const result = await runMicDiarizationStep(session, config, entries, 0, {}, noop, noop);
+      const result = await runMicDiarizationStep(session, config, entries, [], new Map(), {}, noop, noop);
       assert.deepStrictEqual(result.entries, entries);
     } finally {
       rmSync(sessionDir, { recursive: true, force: true });
     }
   });
 
-  await t.test("skips when sys diarization already found speakers (sysSegmentCount > 0)", async () => {
+  // The old hard gate (sysSegmentCount > 0 -> skip) is gone: sys speakers and
+  // mic diarization now merge via mergeMicClustersWithSys. Without mic wav
+  // files the step still fails open — just at the file-count gate instead.
+  await t.test("no longer early-skips when sys found speakers; fails open on empty session dir", async () => {
     const sessionDir = mkdtempSync(join(tmpdir(), "meet-test-mic-diarize-"));
     try {
       const session = makeSession(sessionDir);
-      const result = await runMicDiarizationStep(session, enabledConfig, entries, 2, {}, noop, noop);
+      const sysSegments: DiarSegment[] = [{ start: 0, end: 30, speaker: "Speaker 1" }];
+      const sysCentroids = new Map([["Speaker 1", new Array(256).fill(0.01)]]);
+      const result = await runMicDiarizationStep(session, enabledConfig, entries, sysSegments, sysCentroids, {}, noop, noop);
       assert.deepStrictEqual(result.entries, entries);
+      assert.deepStrictEqual(result.micDiarSegments, []);
     } finally {
       rmSync(sessionDir, { recursive: true, force: true });
     }
@@ -399,7 +406,7 @@ test("runMicDiarizationStep", async (t) => {
     try {
       const session = makeSession(sessionDir);
       const config: Config = { ...enabledConfig, analysisBin: join(sessionDir, "nonexistent-binary") };
-      const result = await runMicDiarizationStep(session, config, entries, 0, {}, noop, noop);
+      const result = await runMicDiarizationStep(session, config, entries, [], new Map(), {}, noop, noop);
       assert.deepStrictEqual(result.entries, entries);
     } finally {
       rmSync(sessionDir, { recursive: true, force: true });
@@ -413,7 +420,7 @@ test("runMicDiarizationStep", async (t) => {
       // enabledConfig.analysisBin ("") resolves via resolveAnalysisBin's default
       // lookup, which may or may not exist on this machine — the mic-file-count
       // gate must be reached (and fire) regardless, since no mic-*.wav exists.
-      const result = await runMicDiarizationStep(session, enabledConfig, entries, 0, {}, noop, noop);
+      const result = await runMicDiarizationStep(session, enabledConfig, entries, [], new Map(), {}, noop, noop);
       assert.deepStrictEqual(result.entries, entries);
       assert.deepStrictEqual(result.labelOverrides, new Map());
     } finally {

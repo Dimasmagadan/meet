@@ -25,7 +25,16 @@ export interface TranscribeResult {
 const HALLUCINATION_PATTERNS: RegExp[] = [
   /^редактор\s+субтитров/i,
   /^корректор[.,!:]?\s*/i,
-  /^субтитры?\s+(выполнил|делал|сделал|сделала)/i,
+  // Credits line garbled with a name in front of the role: «Семкин Корректор
+  // А. Егорова». The single-letter-initial tail keeps it off real prose —
+  // «Корректор проверил текст договора» has no initial after the role, and
+  // the dominance rule below still protects any partial overlap. Lookbehind
+  // instead of \b: JS \b never fires next to Cyrillic (non-\w chars).
+  /(?<![а-яёa-z])корректор\s+[а-яё]\.\s*[а-яё]+/i,
+  /^субтитры?\s+(выполнил|делал|сделал|сделала|создавал|создала)/i,
+  // Whole-sentence outro form only — real speech keeps other words around the
+  // phrase, which the whole-sentence anchor preserves. (No \b — Cyrillic.)
+  /^продолжение\s+следует[.!?…]*$/i,
   /технические\s+работы/i,
   /^просим\s+прощения/i,
   /канал\s+обновлен/i,
@@ -128,6 +137,20 @@ export function cleanText(raw: string): string {
 
   // P2-1: patterns used to delete every sentence they appeared in. A sentence
   // is now dropped only when the matched noise dominates it.
+  //
+  // Whole-text check first: the splitter below cuts at every [.!?] — mid-line
+  // initials («Семкин Корректор А. Егорова») and bare trailing ellipses
+  // («Продолжение следует...») shatter a single hallucination line into
+  // fragments that individually fail the per-sentence dominance rule. When
+  // nothing but the hallucination (+ at most one stray content word) remains,
+  // the chunk dies in one piece; mixed chunks fall through to per-sentence.
+  if (HALLUCINATION_PATTERNS.some((p) => p.test(text))) {
+    let remaining = text;
+    for (const p of HALLUCINATION_PATTERNS) {
+      remaining = remaining.replace(new RegExp(p.source, p.flags.includes("g") ? p.flags : p.flags + "g"), " ");
+    }
+    if (contentWordCount(remaining) < 2) return "";
+  }
   const sentences = text.split(/(?<=[.!?])\s*/);
   if (sentences.some((l) => HALLUCINATION_PATTERNS.some((p) => p.test(l)))) {
     text = sentences.filter((l) => !isNoiseDominant(l)).join(" ");

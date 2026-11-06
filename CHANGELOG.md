@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+### Fixed
+- remote-party speech no longer piles up under "Me": whisper subtitle-credit hallucinations («Продолжение следует…», «Субтитры создавал…», garbled «…Корректор А. …» lines) are now filtered; mic-channel diarization (`micDiarizationEnabled`) runs alongside sys diarization and folds leaked remote speech into the sys speakers' labels (voiceprint or time-overlap) instead of only working when sys found nobody; the single-voice mic auto-enroll refuses to enroll a voice already registered as a remote speaker; finalize warns loudly when the sys channel captured audio but produced almost no text (wrong output device)
+
+### Added
+- `meet doctor` now reports self-print presence and mic-diarization state on the registry line; speakers.json gains a `sysHealth` diagnostic for the sys-dead case
+
 ## [1.4.0] - 2026-10-31
 
 ### Fixed

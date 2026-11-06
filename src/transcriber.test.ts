@@ -121,6 +121,34 @@ describe("cleanText", () => {
     assert.ok(!result.includes("подписку"));
   });
 
+  // Real-world bleed hallucinations from ~/Meetings/2026-11-06_14-00 and
+  // 2026-11-05_17-14 — whisper emits YouTube subtitle credits on degraded
+  // speaker audio; each exact string here leaked into transcripts as "Me".
+  it("removes hallucination: продолжение следует (whole sentence)", () => {
+    assert.strictEqual(cleanText("Продолжение следует..."), "");
+    assert.strictEqual(cleanText("Продолжение следует"), "");
+    assert.strictEqual(cleanText("Продолжение следует!"), "");
+  });
+
+  it("preserves 'продолжение следует' inside a larger sentence", () => {
+    const text = "Наше продолжение следует обсудить на следующей встрече.";
+    assert.strictEqual(cleanText(text), text);
+  });
+
+  it("removes hallucination: субтитры создавал", () => {
+    assert.strictEqual(cleanText("Субтитры создавал DimaTorzok"), "");
+  });
+
+  it("removes hallucination: garbled credits with name before корректор", () => {
+    assert.strictEqual(cleanText("Семкин Корректор А. Егорова"), "");
+    assert.strictEqual(cleanText("Бойкова Корректор А. Егорова"), "");
+  });
+
+  it("preserves 'корректор' when not followed by credit initials", () => {
+    const text = "Корректор проверил текст договора, всё в порядке.";
+    assert.strictEqual(cleanText(text), text);
+  });
+
   // Preservation fixtures (High #8): бытовое/деловое употребление тех же
   // слов не должно вырезаться — раньше bare /лайк/, /комментарий/, /подписка/
   // ловили эти слова в любом контексте.
