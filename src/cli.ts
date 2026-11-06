@@ -11,6 +11,7 @@ import { chunkFileRegex } from "./regex-utils.js";
 import { transcribeImport, type ImportOptions } from "./import.js";
 import { renameSpeaker } from "./speaker-rename.js";
 import { runSpeakersSuggest } from "./speakers-suggest.js";
+import { runSpeakersIdentify, runSpeakersReview, nameRegistrySpeaker, mergeRegistrySpeakers, DEFAULT_DUP_THRESHOLD } from "./speakers-identify.js";
 import { loadRegistry, saveRegistry, forgetSpeaker, registerSpeaker, matchesLogPath } from "./speaker-registry.js";
 import { concatMicChunks, cleanupMicConcat, runDiarizer } from "./diarization.js";
 import { detectGitContext, linkRepoToMeeting } from "./git-context.js";
@@ -214,6 +215,43 @@ export function createProgram(): Command {
     .option("--seconds <n>", "Recording length in seconds", parsePositiveInteger, 20)
     .action(async (opts: { seconds?: number }) => {
       await runSpeakersEnrollSelf(opts.seconds ?? 20);
+    });
+
+  speakers
+    .command("identify")
+    .description("Review unnamed registry speakers: talk time, utterances across meetings, duplicate candidates")
+    .argument("[globalId]", "Registry speaker id — print its full card (default: overview of all unnamed)")
+    .option("--full", "Print every utterance instead of a spread sample")
+    .option("--dup-threshold <n>", "Cosine above which two voices are flagged as possible duplicates", parseNonNegativeNumber, DEFAULT_DUP_THRESHOLD)
+    .action(async (globalId: string | undefined, opts: { full?: boolean; dupThreshold: number }) => {
+      runSpeakersIdentifyCommand(globalId, opts);
+    });
+
+  speakers
+    .command("review")
+    .description("Interactive naming: per unnamed voice show its newest meetings + utterances, then type a name, skip, or expand")
+    .argument("[globalId]", "Review just this registry speaker id (default: walk all unnamed by talk time)")
+    .action(async (globalId: string | undefined) => {
+      await runSpeakersReviewCommand(globalId);
+    });
+
+  speakers
+    .command("name")
+    .description("Name a registry speaker and backfill the name across all past meetings that heard this voice")
+    .argument("<globalId>", "Registry speaker id (from `meet speakers identify`)")
+    .argument("<newName>", "Display name for the voice")
+    .option("--no-backfill", "Only write the registry name, leave past meeting transcripts untouched")
+    .action(async (globalId: string, newName: string, opts: { backfill: boolean }) => {
+      await runSpeakersName(globalId, newName, opts);
+    });
+
+  speakers
+    .command("merge")
+    .description("Merge a duplicate registry voice into another (voiceprints united, past meetings re-pointed)")
+    .argument("<keepId>", "Registry speaker id to keep")
+    .argument("<dropId>", "Registry speaker id to merge away")
+    .action(async (keepId: string, dropId: string) => {
+      await runSpeakersMerge(keepId, dropId);
     });
 
   program
@@ -496,6 +534,12 @@ export function parseNonNegativeInteger(value: string): number {
 
 export function parsePositiveInteger(value: string): number {
   return parseInteger(value, "value", false);
+}
+
+function parseNonNegativeNumber(value: string): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) throw new InvalidArgumentError("value must be a non-negative number");
+  return parsed;
 }
 
 function parseModel(value: string): "small" | "medium" {
@@ -987,6 +1031,86 @@ async function runSpeakersForget(globalId: string) {
     console.log(chalk.green(`Forgot ${globalId}; its voice will re-register fresh in the next meeting.`));
   } finally {
     releaseRegistryLock();
+  }
+}
+
+function runSpeakersIdentifyCommand(globalId: string | undefined, opts: { full?: boolean; dupThreshold: number }) {
+  const config = loadConfig();
+  const lines = runSpeakersIdentify(
+    { outputDir: config.outputDir, registryPath: config.speakerRegistryPath },
+    globalId,
+    { dupThreshold: opts.dupThreshold, full: opts.full },
+  );
+  for (const line of lines) console.log(line);
+}
+
+async function runSpeakersReviewCommand(globalId: string | undefined) {
+  const config = loadConfig();
+  if (!config.speakerRegistryEnabled) {
+    console.log(chalk.yellow("Speaker registry is disabled."));
+    process.exit(1);
+  }
+
+  try {
+    const outcome = await runSpeakersReview(
+      { outputDir: config.outputDir, registryPath: config.speakerRegistryPath },
+      globalId,
+    );
+    if (outcome.named.length > 0) console.log(chalk.green(`Named ${outcome.named.length} voice(s).`));
+    if (outcome.remaining > 0) console.log(chalk.gray(`${outcome.remaining} unnamed voice(s) left — run \`meet speakers review\` again.`));
+  } catch (err) {
+    console.log(chalk.red(err instanceof Error ? err.message : String(err)));
+    process.exit(1);
+  }
+}
+
+async function runSpeakersName(globalId: string, newName: string, opts: { backfill: boolean }) {
+  const config = loadConfig();
+  if (!config.speakerRegistryEnabled) {
+    console.log(chalk.yellow("Speaker registry is disabled."));
+    process.exit(1);
+  }
+
+  try {
+    const result = await nameRegistrySpeaker(
+      { outputDir: config.outputDir, registryPath: config.speakerRegistryPath },
+      globalId,
+      newName,
+      { backfill: opts.backfill },
+    );
+    console.log(chalk.green(`Named ${globalId} → "${newName}"; future meetings auto-apply it.`));
+    if (result.backfill) {
+      const b = result.backfill;
+      if (b.meetingsTried === 0) {
+        console.log(chalk.gray("No past meeting references this voice — nothing to backfill."));
+      } else {
+        console.log(chalk.green(`Backfilled ${b.patched}/${b.meetingsTried} meeting(s).`));
+        for (const f of b.failures) console.log(chalk.yellow(`  ${f.dir}: ${f.error}`));
+      }
+    }
+  } catch (err) {
+    console.log(chalk.red(err instanceof Error ? err.message : String(err)));
+    process.exit(1);
+  }
+}
+
+async function runSpeakersMerge(keepId: string, dropId: string) {
+  const config = loadConfig();
+  if (!config.speakerRegistryEnabled) {
+    console.log(chalk.yellow("Speaker registry is disabled."));
+    process.exit(1);
+  }
+
+  try {
+    const { kept, meetingsRewritten } = await mergeRegistrySpeakers(
+      { outputDir: config.outputDir, registryPath: config.speakerRegistryPath },
+      keepId,
+      dropId,
+    );
+    console.log(chalk.green(`Merged ${dropId} into ${keepId}${kept.name ? ` ("${kept.name}")` : ""}; re-pointed ${meetingsRewritten} meeting(s).`));
+  } catch (err) {
+    console.log(chalk.red(err instanceof Error ? err.message : String(err)));
+    process.exit(1);
   }
 }
 

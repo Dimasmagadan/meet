@@ -88,6 +88,11 @@ meet dashboard [--output <f>]   Browse past meetings as a local HTML dashboard
 meet ask <sessionDir> <question> Ask opencode about a live recording transcript
 meet rename <dir> <id> <name>   Rename a diarized speaker label in a finalized meeting
 meet link <dir> <repoPath>      Attach/replace git repo context in a finalized meeting's meta.md
+meet speakers identify [id]     Review unnamed registry voices (talk time, utterances, duplicates)
+meet speakers review [id]       Interactive naming: per voice show newest meetings + utterances, type a name or skip
+meet speakers name <id> <name>  Name a registry voice; backfills past meetings (--no-backfill: registry only)
+meet speakers merge <keep> <drop>  Merge a duplicate registry voice into another
+meet speakers forget <id>       Drop a registry voice so it re-registers fresh
 meet speakers [suggest]         Registry list / copy-paste rename suggestions
 meet speakers enroll-self <n>   Enroll your own voiceprint into the registry
 meet bin-path                   Print resolved runner paths as JSON (used by the menu bar app)
@@ -220,6 +225,22 @@ If the meeting was auto-started from a calendar event (see Menu bar app above), 
 ```bash
 meet speakers suggest ~/Meetings/2026-08-05_10-00-weekly-sync
 ```
+
+The cross-session registry accumulates one voice entry per unrecognized speaker. `meet speakers identify` reviews the unnamed ones — total talk time, the meetings that heard the voice, sampled utterances, and near-identical duplicate candidates:
+
+```bash
+meet speakers identify                # overview of all unnamed voices
+meet speakers identify <globalId>     # full card for one voice
+```
+
+`meet speakers review` is the interactive loop over the same data: for each unnamed voice it prints the total meeting count, the three newest meetings with their folder paths and 3–4 utterances each, then asks for a name — Enter skips, `m` widens the view (next meetings, then more utterances per meeting), `q` quits:
+
+```bash
+meet speakers review                # walk all unnamed voices by talk time
+meet speakers review <globalId>     # just this voice
+```
+
+`meet speakers name <globalId> "Имя"` writes the name into the registry and backfills it across every past meeting that heard the voice (same rename path; `--no-backfill` touches only the registry). Duplicate registry rows — the same person registered twice below the match threshold — collapse with `meet speakers merge <keepId> <dropId>`, which also re-points the past meetings' registry references.
 
 ### Parakeet A/B pass
 

@@ -437,6 +437,43 @@ export function forgetSpeaker(registry: SpeakerRegistry, globalId: string): bool
   return true;
 }
 
+// The manual fix for duplicate rows that accumulated below the match threshold
+// before anyone named them. `keep` survives with the union of voice variants
+// (keep's own first, capped at MAX_CENTROIDS — the same "identity diversity
+// beats unbounded growth" trade-off as attachCentroid), the summed match count
+// and the earliest creation metadata; the dropped row is spliced out. Same-
+// backend only: matching is backend-scoped, so a cross-backend merge would
+// produce a print that can never match again. Mutates `registry` in place,
+// pure w.r.t. disk — the caller loads/saves.
+export function mergeSpeakers(registry: SpeakerRegistry, keepId: string, dropId: string): RegistrySpeaker {
+  if (keepId === dropId) throw new Error("Cannot merge a speaker into itself");
+  const keep = registry.speakers.find((s) => s.id === keepId);
+  const drop = registry.speakers.find((s) => s.id === dropId);
+  if (!keep) throw new Error(`No registry speaker with id ${keepId}`);
+  if (!drop) throw new Error(`No registry speaker with id ${dropId}`);
+  if (keep.backend !== drop.backend) {
+    throw new Error(`Backends differ (${keep.backend} vs ${drop.backend}) — voices are never cross-matched across backends`);
+  }
+  if (keep.isSelf || drop.isSelf) throw new Error("Cannot merge self voiceprints");
+  if (keep.quarantined || drop.quarantined) throw new Error("Cannot merge quarantined entries");
+
+  const centroids = centroidsOf(keep).slice(0, MAX_CENTROIDS);
+  for (const c of centroidsOf(drop)) {
+    if (centroids.length >= MAX_CENTROIDS) break;
+    centroids.push(c);
+  }
+  keep.centroids = centroids;
+  keep.embedding = centroids[0];
+  keep.name = keep.name ?? drop.name;
+  keep.matchCount += drop.matchCount;
+  if (drop.createdAt < keep.createdAt) {
+    keep.createdAt = drop.createdAt;
+    keep.sourceMeetingId = drop.sourceMeetingId;
+  }
+  registry.speakers.splice(registry.speakers.findIndex((s) => s.id === dropId), 1);
+  return keep;
+}
+
 export async function appendMatchesLog(path: string, lines: string[]): Promise<void> {
   if (lines.length === 0) return;
   const expanded = expandPath(path);

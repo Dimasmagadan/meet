@@ -48,6 +48,7 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 - **Live speaker labels** (needs the registry) — during recording, each transcribed chunk gets a cheap on-device voiceprint (`AudioAnalysis embed`, ~0.3 s on the ANE) matched against the registry: named people appear under their name in the live transcript and notch panel, unnamed known voices as `Speaker N`. Read-only against the registry; the final pass stays authoritative.
 - **Talk-time statistics** — per-speaker duration & percentage, rendered as a `## Talk Time` footer on every finalized transcript.
 - **Speaker-name suggestions** — `meet speakers suggest <dir>` prints talk time, registry match confidence, and (for calendar-auto-started meetings) the attendee list against still-unnamed speakers, with copy-pasteable `meet rename` lines. Never renames on its own.
+- **Voice review & naming** — `meet speakers identify [id]` lists unnamed registry voices by total talk time with sampled utterances and near-identical duplicate candidates (cosine ≥ 0.65, `--dup-threshold`); `meet speakers review [id]` is the interactive loop — per voice it shows the three newest meetings with utterances and asks for a name (skip / more / quit); `meet speakers name <id> <name>` names a voice and backfills it across every past meeting that heard it; `meet speakers merge <keep> <drop>` collapses duplicate rows.
 <!-- /FEATURES:speaker-identification -->
 
 <!-- FEATURES:ab-comparison -->
@@ -125,6 +126,10 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 | `meet link <dir> <repoPath>` | Attach/replace git repo context |
 | `meet speakers list / forget` | Cross-session speaker registry management |
 | `meet speakers suggest <dir>` | Suggest speaker names from calendar attendees + registry matches |
+| `meet speakers identify [id]` | Review unnamed registry voices: talk time, utterances across meetings, duplicate candidates |
+| `meet speakers review [id]` | Interactive naming: per voice, newest meetings + utterances, then type a name or skip |
+| `meet speakers name <id> <name>` | Name a registry voice and backfill the name across past meetings (`--no-backfill` skips them) |
+| `meet speakers merge <keep> <drop>` | Merge a duplicate registry voice into another |
 | `meet dashboard` | Generate HTML dashboard |
 | `meet bin-path` | Print resolved runner paths (used by the menu bar app) |
 | `meet model [name]` | List whisper models / hot-swap the live model (applies from the next chunk); `--final` targets the finalization model |

@@ -84,7 +84,7 @@ export function buildSuggestion(meetingDir: string, record: SpeakersRecord): str
 
 // Double-quote for shell use, escaping the characters that are special
 // inside double quotes (P3 row 11, SPEC_SAFETY_NET_2026-10-31 §7).
-function shellQuote(value: string): string {
+export function shellQuote(value: string): string {
   return `"${value.replace(/[\\"`$]/g, (ch) => `\\${ch}`)}"`;
 }
 
