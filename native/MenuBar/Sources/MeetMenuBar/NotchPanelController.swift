@@ -5,7 +5,7 @@ import Cocoa
 // specs/SPEC_NOTCH_TABS_2026-08-12.md (Ask AI mode). The window's collapsed
 // frame *is* the notch rect (a physical cutout, so a window there is
 // invisible by definition) — hovering it grows the same window downward.
-final class NotchPanelController: NSObject {
+final class NotchPanelController: NSObject, NSMenuDelegate {
     static let maxLines = 4
     static let placeholder = "Ждём данные…"
 
@@ -14,11 +14,14 @@ final class NotchPanelController: NSObject {
     // ~60 reading columns at 14pt, not a measured character count.
     private static let bigWidth: CGFloat = 620
     private static let bigHeightFraction: CGFloat = 0.5
-    private static let buttonSize = NSSize(width: 72, height: 20)
+    private static let buttonSize = NSSize(width: 80, height: 20)
     private static let hideDelay: TimeInterval = 0.35
     private static let pollInterval: TimeInterval = 1.0
-    // Scrollback shown once expanded; tail-4 stays the pure-function default (see selfCheckTailExtraction).
-    private static let scrollbackLines = 200
+    // Effectively the whole transcript. The panel updates by appending only the new
+    // tail (see updateTranscript), which needs a stable window start — a small cap
+    // slides the window on every entry and visibly shifts the text being read.
+    // tail-4 stays the pure-function default (see selfCheckTailExtraction).
+    private static let scrollbackLines = 4000
     // No public API exposes the physical notch's corner radius; 12pt matches it visually
     // on 14"/16" MacBook Pro (M1 Pro+).
     private static let notchCornerRadius: CGFloat = 12
@@ -49,6 +52,8 @@ final class NotchPanelController: NSObject {
     private var modeButton: NSButton?
     private var askField: NSTextField?
     private var askSubmitButton: NSButton?
+    private var copyButton: NSButton?
+    private var autoScrollButton: NSButton?
     private var collapsedFrame: NSRect = .zero
     private var expandedFrame: NSRect = .zero
     private var bigFrame: NSRect = .zero
@@ -57,6 +62,10 @@ final class NotchPanelController: NSObject {
     private var pollTimer: Timer?
     private var hideWorkItem: DispatchWorkItem?
     private var armed = false
+    private var autoScrollEnabled = false
+    private var lastDisplayedText: String?
+    private var contextMenuOpen = false
+    private var flashWorkItem: DispatchWorkItem?
 
     private var mode: Mode = .transcript
     private var pendingAskId: String?
@@ -159,6 +168,7 @@ final class NotchPanelController: NSObject {
         guard armed else { return }
         stopPolling()
         hideWorkItem?.cancel()
+        flashWorkItem?.cancel()
         panel?.orderOut(nil)
         panel?.close()
         panel = nil
@@ -166,9 +176,13 @@ final class NotchPanelController: NSObject {
         textView = nil
         expandButton = nil
         modeButton = nil
+        copyButton = nil
+        autoScrollButton = nil
         askField = nil
         askSubmitButton = nil
         isBigExpanded = false
+        lastDisplayedText = nil
+        contextMenuOpen = false
         mode = .transcript
         arm()
     }
@@ -176,10 +190,13 @@ final class NotchPanelController: NSObject {
     private func disarm() {
         stopPolling()
         hideWorkItem?.cancel()
+        flashWorkItem?.cancel()
         askInFlight = false
         pendingAskId = nil
         lastAnswer = nil
         askTicks = 0
+        lastDisplayedText = nil
+        contextMenuOpen = false
         setMode(.transcript, animated: false)
         panel?.orderOut(nil)
     }
@@ -220,10 +237,15 @@ final class NotchPanelController: NSObject {
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
 
-        let textView = NSTextView(frame: NSRect(origin: .zero, size: scrollView.contentSize))
+        let textView = CopyTextView(frame: NSRect(origin: .zero, size: scrollView.contentSize))
         textView.string = Self.placeholder
         textView.font = .systemFont(ofSize: 14)
         textView.textColor = .white
+        // Each entry line is one paragraph — paragraphSpacing is the gap between
+        // utterances; line height inside a wrapped entry stays untouched.
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.paragraphSpacing = 6
+        textView.defaultParagraphStyle = paragraphStyle
         textView.drawsBackground = false
         textView.isEditable = false
         textView.isSelectable = true
@@ -235,6 +257,12 @@ final class NotchPanelController: NSObject {
         textView.textContainer?.containerSize = NSSize(width: scrollView.contentSize.width, height: .greatestFiniteMagnitude)
 
         scrollView.documentView = textView
+        // Weak self + textView re-read at call time: the closure is stored on the text
+        // view itself, so capturing it here strongly would retain-cycle.
+        textView.onContextMenu = { [weak self] event in
+            guard let self, let textView = self.textView else { return nil }
+            return self.buildCopyMenu(for: event, in: textView)
+        }
 
         let expandButton = FirstMouseButton(title: "Раскрыть", target: self, action: #selector(toggleBigExpand))
         expandButton.bezelStyle = .inline
@@ -265,6 +293,16 @@ final class NotchPanelController: NSObject {
         askSubmitButton.frame = askRow.button
         askSubmitButton.isHidden = true
 
+        let autoScrollButton = FirstMouseButton(title: "Автоскролл", target: self, action: #selector(toggleAutoScroll))
+        autoScrollButton.bezelStyle = .inline
+        autoScrollButton.font = .systemFont(ofSize: 11)
+        autoScrollButton.frame = Self.buttonFrame(for: initialSize, notchHeight: notchHeight, slot: 2)
+
+        let copyButton = FirstMouseButton(title: "Копировать", target: self, action: #selector(copyAll))
+        copyButton.bezelStyle = .inline
+        copyButton.font = .systemFont(ofSize: 11)
+        copyButton.frame = Self.buttonFrame(for: initialSize, notchHeight: notchHeight, slot: 3)
+
         let content = TrackingView(frame: collapsedFrame)
         content.wantsLayer = true
         content.layer?.backgroundColor = NSColor.black.cgColor
@@ -275,6 +313,8 @@ final class NotchPanelController: NSObject {
         content.addSubview(scrollView)
         content.addSubview(expandButton)
         content.addSubview(modeButton)
+        content.addSubview(autoScrollButton)
+        content.addSubview(copyButton)
         content.addSubview(askField)
         content.addSubview(askSubmitButton)
         content.onHoverChange = { [weak self] hovering in self?.handleHover(hovering) }
@@ -285,6 +325,8 @@ final class NotchPanelController: NSObject {
         self.textView = textView
         self.expandButton = expandButton
         self.modeButton = modeButton
+        self.autoScrollButton = autoScrollButton
+        self.copyButton = copyButton
         self.askField = askField
         self.askSubmitButton = askSubmitButton
     }
@@ -308,6 +350,10 @@ final class NotchPanelController: NSObject {
     }
 
     private var shouldSuppressHide: Bool {
+        // A context menu or a text selection outlives the cursor: collapsing now
+        // would destroy the thing the user is copying from.
+        if contextMenuOpen { return true }
+        if let selected = textView?.selectedRange(), selected.length > 0 { return true }
         guard mode == .askAI else { return false }
         if askInFlight { return true }
         if let field = askField, !field.stringValue.trimmingCharacters(in: .whitespaces).isEmpty { return true }
@@ -327,6 +373,7 @@ final class NotchPanelController: NSObject {
         setMode(.transcript, animated: false)
         isBigExpanded = false
         expandButton?.title = "Раскрыть"
+        textView?.setSelectedRange(NSRange(location: 0, length: 0))
         animate(to: collapsedFrame)
     }
 
@@ -374,6 +421,9 @@ final class NotchPanelController: NSObject {
             expandButton?.isHidden = true
             askField?.isHidden = false
             askSubmitButton?.isHidden = false
+            // The answer replaces the transcript in the shared text view — drop the
+            // tracked text so the next transcript tick re-renders from scratch.
+            lastDisplayedText = nil
             // Force bigFrame — the 160pt hover height can't hold a field, an answer,
             // and two button rows.
             if animated { animate(to: bigFrame) }
@@ -443,15 +493,30 @@ final class NotchPanelController: NSObject {
         let newExpandFrame = Self.buttonFrame(for: size, notchHeight: notchHeight, slot: 0)
         let newModeFrame = Self.buttonFrame(for: size, notchHeight: notchHeight, slot: 1)
         let askRow = Self.askRowFrame(for: size)
-        NSAnimationContext.runAnimationGroup { ctx in
+        let newAutoScrollFrame = Self.buttonFrame(for: size, notchHeight: notchHeight, slot: 2)
+        let newCopyFrame = Self.buttonFrame(for: size, notchHeight: notchHeight, slot: 3)
+        let savedOrigin = scrollView?.contentView.bounds.origin
+        NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.18
             panel.animator().setFrame(frame, display: true)
             scrollView?.animator().frame = newScrollFrame
             expandButton?.animator().frame = newExpandFrame
             modeButton?.animator().frame = newModeFrame
+            autoScrollButton?.animator().frame = newAutoScrollFrame
+            copyButton?.animator().frame = newCopyFrame
             askField?.animator().frame = askRow.field
             askSubmitButton?.animator().frame = askRow.button
-        }
+        }, completionHandler: { [weak self] in
+            // Resizing re-anchors the visible region — pin it back so the text the
+            // user was reading stays exactly where it was (or follow the tail when
+            // auto-scroll is on).
+            guard let self, let scrollView = self.scrollView, let textView = self.textView else { return }
+            if self.autoScrollEnabled {
+                textView.scrollToEndOfDocument(nil)
+            } else if let saved = savedOrigin {
+                self.scroll(scrollView, to: saved)
+            }
+        })
     }
 
     // MARK: - Polling
@@ -491,11 +556,58 @@ final class NotchPanelController: NSObject {
         let text = Self.assembleDisplayText(body: body, attendees: Self.currentAttendees())
 
         guard let textView = textView, let scrollView = scrollView else { return }
-        let stickToBottom = isScrolledToBottom(scrollView)
-        textView.string = text
-        if stickToBottom {
+        guard text != lastDisplayedText else { return }
+
+        // The view can be rewritten outside this path (Ask AI answers) — any divergence
+        // from the tracked text downgrades the append fast-path to a full replace.
+        if lastDisplayedText != nil, textView.string != lastDisplayedText {
+            lastDisplayedText = nil
+        }
+
+        let wasAtBottom = isScrolledToBottom(scrollView)
+        if let old = lastDisplayedText, text.hasPrefix(old) {
+            // Append-only growth: mutate the tail in place, so scroll offset, layout of
+            // the visible region, and any selection all stay put — the text the user is
+            // reading never moves, new entries just flow in below it.
+            appendToTextView(String(text.dropFirst(old.count)))
+        } else {
+            let savedOrigin = scrollView.contentView.bounds.origin
+            setTextViewText(text)
+            scroll(scrollView, to: savedOrigin)
+        }
+        lastDisplayedText = text
+
+        // Auto-follow only when the toggle is on AND the user is at the tail; scrolling
+        // up pauses it until they come back to the bottom.
+        if autoScrollEnabled, wasAtBottom {
             textView.scrollToEndOfDocument(nil)
         }
+    }
+
+    private func setTextViewText(_ text: String) {
+        guard let textView = textView else { return }
+        textView.textStorage?.setAttributedString(NSAttributedString(string: text, attributes: displayAttributes()))
+    }
+
+    private func appendToTextView(_ delta: String) {
+        guard let textView = textView, !delta.isEmpty else { return }
+        textView.textStorage?.append(NSAttributedString(string: delta, attributes: displayAttributes()))
+    }
+
+    // Explicit attributes for every mutation: plain `textView.string =` relies on
+    // AppKit attribute fallback, which is exactly the kind of behavior that drifts
+    // between macOS releases.
+    private func displayAttributes() -> [NSAttributedString.Key: Any] {
+        var attributes: [NSAttributedString.Key: Any] = [:]
+        if let font = textView?.font { attributes[.font] = font }
+        if let color = textView?.textColor { attributes[.foregroundColor] = color }
+        if let paragraphStyle = textView?.defaultParagraphStyle { attributes[.paragraphStyle] = paragraphStyle }
+        return attributes
+    }
+
+    private func scroll(_ scrollView: NSScrollView, to origin: NSPoint) {
+        scrollView.contentView.scroll(to: origin)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
     private func pollAskResponse() {
@@ -563,6 +675,81 @@ final class NotchPanelController: NSObject {
         let visibleMaxY = scrollView.contentView.bounds.maxY
         let documentHeight = scrollView.documentView?.frame.height ?? 0
         return visibleMaxY >= documentHeight - 4
+    }
+
+    // MARK: - Copy / auto-scroll controls
+
+    @objc private func toggleAutoScroll() {
+        autoScrollEnabled.toggle()
+        autoScrollButton?.title = autoScrollEnabled ? "Автоскролл ✓" : "Автоскролл"
+        if autoScrollEnabled {
+            textView?.scrollToEndOfDocument(nil)
+        }
+    }
+
+    @objc private func copyAll() {
+        guard let text = textView?.string, !text.isEmpty, text != Self.placeholder else { return }
+        copyToPasteboard(text)
+        flashCopyFeedback()
+    }
+
+    @objc private func copySelection() {
+        guard let textView = textView else { return }
+        let selected = textView.selectedRange()
+        guard selected.length > 0 else { return }
+        copyToPasteboard((textView.string as NSString).substring(with: selected))
+        flashCopyFeedback()
+    }
+
+    @objc private func copyUtterance(_ sender: NSMenuItem) {
+        guard let line = sender.representedObject as? String, !line.isEmpty else { return }
+        copyToPasteboard(line)
+        flashCopyFeedback()
+    }
+
+    private func buildCopyMenu(for event: NSEvent, in view: NSTextView) -> NSMenu {
+        contextMenuOpen = true
+        let menu = NSMenu()
+        menu.delegate = self // menuDidClose clears contextMenuOpen
+
+        let point = view.convert(event.locationInWindow, from: nil)
+        var index = (view.string as NSString).length
+        if let layoutManager = view.layoutManager, let container = view.textContainer {
+            var fraction: CGFloat = 0
+            index = layoutManager.characterIndex(for: point, in: container, fractionOfDistanceBetweenInsertionPoints: &fraction)
+        }
+
+        if let selected = textView?.selectedRange(), selected.length > 0 {
+            menu.addItem(withTitle: "Копировать выделенное", action: #selector(copySelection), keyEquivalent: "")
+        }
+        let line = Self.utteranceLine(at: index, in: view.string)
+        if !line.isEmpty {
+            let item = NSMenuItem(title: "Копировать реплику", action: #selector(copyUtterance(_:)), keyEquivalent: "")
+            item.representedObject = line
+            menu.addItem(item)
+        }
+        menu.addItem(withTitle: "Копировать всё", action: #selector(copyAll), keyEquivalent: "")
+        for item in menu.items { item.target = self }
+        return menu
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        contextMenuOpen = false
+    }
+
+    private func copyToPasteboard(_ string: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(string, forType: .string)
+    }
+
+    private func flashCopyFeedback() {
+        guard let copyButton = copyButton else { return }
+        flashWorkItem?.cancel()
+        copyButton.title = "✓ Готово"
+        let item = DispatchWorkItem { [weak copyButton] in copyButton?.title = "Копировать" }
+        flashWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
     }
 
     // MARK: - Pure helpers (see selfCheckTailExtraction)
@@ -641,6 +828,15 @@ final class NotchPanelController: NSObject {
         return entryLines.suffix(maxLines).map { $0.replacingOccurrences(of: "**", with: "") }
     }
 
+    // The utterance line under the clicked character, for right-click copy; empty when
+    // the click landed below the text.
+    static func utteranceLine(at index: Int, in text: String) -> String {
+        let ns = text as NSString
+        guard index >= 0, index < ns.length else { return "" }
+        let paragraph = ns.paragraphRange(for: NSRange(location: index, length: 0))
+        return ns.substring(with: paragraph).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     // Runnable check for the non-trivial logic here (no XCTest target in this package).
     // Invoked via `--self-test-notch` in main.swift.
     static func selfCheckTailExtraction() {
@@ -660,13 +856,23 @@ final class NotchPanelController: NSObject {
         assert(assembleDisplayText(body: "line1", attendees: ["Alice", "Bob"]) == "Участники: Alice, Bob\nline1")
         assert(assembleDisplayText(body: "line1", attendees: []) == "line1")
 
-        // buttonFrame slots 0 and 1 don't overlap at hover width (§3.3).
+        // buttonFrame slots 0–3 don't overlap at hover width (§3.3).
         let hoverSize = NSSize(width: panelWidth, height: expandedHeight)
         let nh: CGFloat = 32
         let slot0 = buttonFrame(for: hoverSize, notchHeight: nh, slot: 0)
         let slot1 = buttonFrame(for: hoverSize, notchHeight: nh, slot: 1)
+        let slot3 = buttonFrame(for: hoverSize, notchHeight: nh, slot: 3)
         assert(slot0.minX >= slot1.maxX, "button slots overlap at hover width")
         assert(slot0.maxX > slot1.maxX, "slot 0 should be rightmost")
+        assert(slot0.minX >= slot3.maxX, "4-button row overlaps at hover width")
+        assert(slot3.minX >= 0, "leftmost button lands off-panel")
+
+        // utteranceLine: right-click copy targets exactly one display line, nothing
+        // leaks from neighbors, clicks below the text give nothing.
+        let sample = "Участники: A, B\n[10:00:00] Me: привет\n[10:00:30] Speaker 1: ок\n"
+        assert(utteranceLine(at: 5, in: sample) == "Участники: A, B")
+        assert(utteranceLine(at: sample.count - 3, in: sample) == "[10:00:30] Speaker 1: ок")
+        assert(utteranceLine(at: sample.count, in: sample) == "")
 
         // scrollFrame with a bottom inset stays inside the panel; 0 inset is byte-identical.
         let scrollWithInset = scrollFrame(for: hoverSize, notchHeight: nh, bottomInset: askRowHeight)
@@ -718,4 +924,13 @@ private final class FirstMouseButton: NSButton {
 private final class KeyPanel: NSPanel {
     var allowsKey = false
     override var canBecomeKey: Bool { allowsKey }
+}
+
+// The default NSTextView context menu is the responder-chain edit menu (nil targets),
+// which never resolves in a panel that isn't key — transcript mode deliberately never
+// makes this panel key. Copy items carry explicit targets on the controller instead,
+// so right-click copy works without stealing keyboard focus from the app underneath.
+private final class CopyTextView: NSTextView {
+    var onContextMenu: ((NSEvent) -> NSMenu?)?
+    override func menu(for event: NSEvent) -> NSMenu? { onContextMenu?(event) ?? super.menu(for: event) }
 }
