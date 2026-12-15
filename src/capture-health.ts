@@ -46,7 +46,8 @@ export class CaptureHealthMonitor {
   recordChunk(
     source: "mic" | "sys",
     chunkIndex: number,
-    metrics: AudioMetrics
+    metrics: AudioMetrics,
+    samples?: Int16Array,
   ): HealthWarning | null {
     this.totalChunksProcessed++;
 
@@ -54,7 +55,7 @@ export class CaptureHealthMonitor {
       this.micChunkCount++;
       this.lastMicChunkIndex = Math.max(this.lastMicChunkIndex, chunkIndex);
 
-      if (isDigitalSilence(metrics) || isBelowSpeechThreshold("mic", metrics, this.config)) {
+      if (isDigitalSilence(metrics) || isBelowSpeechThreshold("mic", metrics, this.config, samples)) {
         this.consecutiveSilentMic++;
       } else {
         this.consecutiveSilentMic = 0;
@@ -72,7 +73,7 @@ export class CaptureHealthMonitor {
       this.sysChunkCount++;
       this.lastSysChunkIndex = Math.max(this.lastSysChunkIndex, chunkIndex);
 
-      if (isDigitalSilence(metrics) || isBelowSpeechThreshold("sys", metrics, this.config)) {
+      if (isDigitalSilence(metrics) || isBelowSpeechThreshold("sys", metrics, this.config, samples)) {
         this.consecutiveSilentSys++;
       } else {
         this.consecutiveSilentSys = 0;

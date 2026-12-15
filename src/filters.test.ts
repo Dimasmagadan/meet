@@ -166,6 +166,27 @@ describe("filterEntries", () => {
     assert.strictEqual(filtered[0].source, "sys");
   });
 
+  it("removes only the timed mic echo and keeps the user's reply", () => {
+    const echo = { fromMs: 100, toMs: 1800, text: "Выпустим релиз в пятницу" };
+    const reply = { fromMs: 1200, toMs: 2400, text: "Нет, в понедельник" };
+    const shortReply = { fromMs: 3000, toMs: 3400, text: "Да" };
+    const laterSameWords = { ...echo, fromMs: 4600, toMs: 6000 };
+    const mic = { ...makeResult("mic", 1, echo.text), segments: [echo, reply, shortReply, laterSameWords], micEchoScore: 1 };
+    const sys = { ...makeResult("sys", 1, echo.text), segments: [echo, shortReply] };
+    const droppedEcho: FinalChunkResult[] = [];
+    const kept = filterEntries([mic, sys], config, droppedEcho);
+
+    assert.deepEqual(kept[0].segments, [reply, shortReply, laterSameWords]);
+    assert.equal(kept[0].text, "Нет, в понедельник Да Выпустим релиз в пятницу");
+    assert.equal(droppedEcho.length, 0);
+
+    filterEntries([{ ...mic, segments: [echo] }, sys], config, droppedEcho);
+    assert.equal(droppedEcho[0].index, 1);
+
+    const negated = { ...sys, segments: [{ ...echo, text: "Не выпустим релиз в пятницу" }] };
+    assert.deepEqual(filterEntries([{ ...mic, segments: [echo] }, negated], config)[0].segments, [echo]);
+  });
+
   it("drops mic acknowledgement during sys speech", () => {
     const results = [
       makeResult("sys", 1, "Нам нужно сделать презентацию к пятнице"),

@@ -100,9 +100,9 @@ class MicCapture {
 
         inputNode.removeTap(onBus: 0)
 
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: vpFormat) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: vpFormat) { [weak self] buffer, time in
             guard let self, self.isRunning else { return }
-            self.processBuffer(buffer, hwSampleRate: hwSampleRate, hwChannels: hwChannels, isInterleaved: hwIsInterleaved, ratio: ratio)
+            self.processBuffer(buffer, hostTime: time.isHostTimeValid ? time.hostTime : nil, hwSampleRate: hwSampleRate, hwChannels: hwChannels, isInterleaved: hwIsInterleaved, ratio: ratio)
         }
 
         try engine.start()
@@ -155,6 +155,7 @@ class MicCapture {
 
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        writerQueue.sync { wavWriter.markDiscontinuity() }
 
         restartCount += 1
         fputs("MicCapture restarting: \(reason) (#\(restartCount))\n", stderr)
@@ -188,16 +189,21 @@ class MicCapture {
     }
 
     func setPaused(_ value: Bool) {
-        if paused && !value { lastVoiceTime = Date() }
+        if paused && !value {
+            writerQueue.sync { wavWriter.markDiscontinuity() }
+            lastVoiceTime = Date()
+        }
         paused = value
     }
 
-    private func processBuffer(_ buffer: AVAudioPCMBuffer, hwSampleRate: Float64, hwChannels: AVAudioChannelCount, isInterleaved: Bool, ratio: Double) {
+    private func processBuffer(_ buffer: AVAudioPCMBuffer, hostTime: UInt64?, hwSampleRate: Float64, hwChannels: AVAudioChannelCount, isInterleaved: Bool, ratio: Double) {
         let frameLength = Int(buffer.frameLength)
         guard frameLength > 0 else { return }
-        lastBufferTime = Date()
+        let callbackTime = Date()
+        lastBufferTime = callbackTime
 
         if paused { return }
+        let capturedAt = captureStartTime(hostTime: hostTime, callbackTime: callbackTime, duration: Double(frameLength) / hwSampleRate)
 
         var monoSamples = [Int16]()
 
@@ -267,7 +273,7 @@ class MicCapture {
             guard self.isRunning else { return }
             guard !self.errorBudget.tripped else { return }
             do {
-                let chunkReady = try self.wavWriter.appendSamplesIfNeeded(resampled)
+                let chunkReady = try self.wavWriter.appendSamplesIfNeeded(resampled, capturedAt: capturedAt)
                 if chunkReady {
                     if let name = try self.wavWriter.finalizeChunk() {
                         self.onChunkFinalized(name)

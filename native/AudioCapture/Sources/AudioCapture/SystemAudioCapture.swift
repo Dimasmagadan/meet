@@ -120,8 +120,10 @@ class SystemAudioCapture {
         }
 
         var newIOProcID: AudioDeviceIOProcID?
-        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&newIOProcID, aggregateDeviceID, nil) { [weak self] _, inputData, _, _, _ in
-            self?.handleInput(inputData)
+        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&newIOProcID, aggregateDeviceID, nil) { [weak self] _, inputData, inputTime, _, _ in
+            let timestamp = inputTime.pointee
+            let hostTime = timestamp.mFlags.contains(.hostTimeValid) ? timestamp.mHostTime : nil
+            self?.handleInput(inputData, hostTime: hostTime)
         }
         guard ioStatus == noErr, let procID = newIOProcID else {
             throw CaptureError.ioProcCreationFailed(ioStatus)
@@ -136,9 +138,10 @@ class SystemAudioCapture {
         logJSON("info", "sys_stream_started", ["reason": reason, "restart_count": restartCount])
     }
 
-    private func handleInput(_ inputData: UnsafePointer<AudioBufferList>) {
+    private func handleInput(_ inputData: UnsafePointer<AudioBufferList>, hostTime: UInt64?) {
         guard isRunning else { return }
-        lastBufferTime = Date()
+        let callbackTime = Date()
+        lastBufferTime = callbackTime
         guard !paused else { return }
 
         let bufferList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
@@ -147,6 +150,7 @@ class SystemAudioCapture {
         let channels = max(1, Int(buffer.mNumberChannels))
         let frameCount = Int(buffer.mDataByteSize) / MemoryLayout<Float32>.size / channels
         guard frameCount > 0 else { return }
+        let capturedAt = captureStartTime(hostTime: hostTime, callbackTime: callbackTime, duration: Double(frameCount) / sourceSampleRate)
 
         let floatPtr = mData.assumingMemoryBound(to: Float32.self)
         var monoSamples = [Int16]()
@@ -171,7 +175,7 @@ class SystemAudioCapture {
             guard self.isRunning else { return }
             guard !self.errorBudget.tripped else { return }
             do {
-                let chunkReady = try self.wavWriter.appendSamplesIfNeeded(resampled)
+                let chunkReady = try self.wavWriter.appendSamplesIfNeeded(resampled, capturedAt: capturedAt)
                 if chunkReady {
                     if let name = try self.wavWriter.finalizeChunk() {
                         self.onChunkFinalized(name)
@@ -245,7 +249,12 @@ class SystemAudioCapture {
         }
     }
 
-    func setPaused(_ value: Bool) { paused = value }
+    func setPaused(_ value: Bool) {
+        if paused && !value {
+            writerQueue.sync { wavWriter.markDiscontinuity() }
+        }
+        paused = value
+    }
 
     private func restartTap(reason: String) {
         guard isRunning, !isRestarting else { return }
@@ -256,6 +265,7 @@ class SystemAudioCapture {
         defer { isRestarting = false }
 
         teardownTap()
+        writerQueue.sync { wavWriter.markDiscontinuity() }
         restartCount += 1
         fputs("SystemAudioCapture restarting: \(reason) (#\(restartCount))\n", stderr)
         logJSON("warning", "sys_restart", ["reason": reason, "restart_count": restartCount])

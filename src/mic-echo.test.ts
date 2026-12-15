@@ -152,6 +152,42 @@ test("runMicEchoAttributionStep", async (t) => {
     { source: "mic", chunkIndex: 3, timestamp: "14:30:30", text: "это говорит сам пользователь" },
   ];
 
+  await t.test("embeds each timed mic utterance separately and excludes only the covered echo", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "meet-test-mic-echo-"));
+    try {
+      const analysisBin = join(dir, "embed");
+      writeFileSync(analysisBin, [
+        "#!/usr/bin/env node",
+        'const { statSync } = require("node:fs");',
+        // A 0.5 s crop is remote, the 0.75 s crop is distinct from sys.
+        'const bytes = statSync(process.argv[process.argv.indexOf("--input") + 1]).size;',
+        'const match = bytes === 16044 ? 1 : bytes === 24044 ? 3 : -1;',
+        'if (match < 0) process.exit(1);',
+        'process.stdout.write(JSON.stringify({ embedding: Array.from({ length: 256 }, (_, i) => Number(i === match)) }));',
+      ].join("\n"), { mode: 0o755 });
+      writeFileSync(join(dir, "mic-001.wav"), makeSineWav(440, 32000));
+      const common = { chunkIndex: 1, timestamp: "14:30:00" };
+      const echo = { ...common, source: "mic" as const, text: "Пора начинать", chunkSpan: { fromMs: 0, toMs: 500 } };
+      const sys = { ...echo, source: "sys" as const };
+      const reply = { ...common, source: "mic" as const, text: "Секунду", chunkSpan: { fromMs: 500, toMs: 1250 } };
+      const droppedEchoKeys = new Set<string>();
+
+      const result = await runMicEchoAttributionStep(
+        makeSession(dir), { ...baseConfig, analysisBin, lowerProcessPriority: false },
+        [echo, sys, reply], SPEAKERS, new Map(), new Set([1]), new Map(), {},
+        assert.fail, noop, droppedEchoKeys,
+      );
+
+      assert.deepStrictEqual(result.entries, [sys, reply]);
+      assert.equal(result.dropped, 1);
+      assert.equal(result.relabeled, 0);
+      assert.deepStrictEqual(result.micSegments, [{ speaker: "Me", start: 0.5, end: 1.25 }]);
+      assert.equal(droppedEchoKeys.size, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   await t.test("skips when disabled", async () => {
     const sessionDir = mkdtempSync(join(tmpdir(), "meet-test-mic-echo-"));
     try {

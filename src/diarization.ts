@@ -240,12 +240,14 @@ function assignSpeakersCore(
     const chunkRange = offsets.get(entry.chunkIndex);
     if (!chunkRange) return entry;
 
-    const chunkDuration = chunkRange.end - chunkRange.start;
-    if (chunkDuration <= 0) return entry;
+    const start = entry.chunkSpan ? chunkRange.start + entry.chunkSpan.fromMs / 1000 : chunkRange.start;
+    const end = entry.chunkSpan ? Math.min(chunkRange.start + entry.chunkSpan.toMs / 1000, chunkRange.end) : chunkRange.end;
+    const duration = end - start;
+    if (duration <= 0) return entry;
 
     const overlapBySpeaker = new Map<string, number>();
     for (const seg of segments) {
-      const overlap = Math.min(chunkRange.end, seg.end) - Math.max(chunkRange.start, seg.start);
+      const overlap = Math.min(end, seg.end) - Math.max(start, seg.start);
       if (overlap <= 0) continue;
       overlapBySpeaker.set(seg.speaker, (overlapBySpeaker.get(seg.speaker) ?? 0) + overlap);
     }
@@ -259,8 +261,12 @@ function assignSpeakersCore(
       }
     }
 
-    if (!bestSpeaker || bestOverlap / chunkDuration < minOverlapRatio) {
-      return entry;
+    if (entry.chunkSpan && bestSpeaker && overlapBySpeaker.size > 1) {
+      const competing = [...overlapBySpeaker].some(([speaker, overlap]) => speaker !== bestSpeaker && overlap >= duration / 2);
+      if (bestOverlap <= duration / 2 || competing) return { ...entry, speaker: "Unknown" };
+    }
+    if (!bestSpeaker || bestOverlap / duration < minOverlapRatio) {
+      return entry.chunkSpan && source === "mic" ? { ...entry, speaker: "Unknown" } : entry;
     }
 
     const label = resolveLabel(bestSpeaker);

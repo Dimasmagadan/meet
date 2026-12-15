@@ -107,6 +107,41 @@ enum WriterErrorBudgetSelfTest {
             assertionFailure("carry-clear case failed: \(error)")
         }
 
+        do {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("meet-wav-timing-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let epoch = Date(timeIntervalSince1970: 1_800_000_000)
+            var writer = WAVWriter(outputDir: dir, prefix: "sys", chunkDurationSeconds: 1)
+            try writer.startChunk()
+            _ = try writer.appendSamplesIfNeeded([Int16](repeating: 7, count: 8000), capturedAt: epoch)
+            writer.markDiscontinuity()
+            let filled = try writer.appendSamplesIfNeeded(
+                [Int16](repeating: 8, count: 9000), capturedAt: epoch.addingTimeInterval(20)
+            )
+            assert(filled)
+            _ = try writer.finalizeChunk()
+            try writer.startChunk()
+            _ = try writer.flushPartial()
+
+            let first = try Data(contentsOf: dir.appendingPathComponent("sys-001.wav.timing.json"))
+            let second = try Data(contentsOf: dir.appendingPathComponent("sys-002.wav.timing.json"))
+            let firstAnchors = try JSONSerialization.jsonObject(with: first) as? [[String: Int64]]
+            let secondAnchors = try JSONSerialization.jsonObject(with: second) as? [[String: Int64]]
+            assert(firstAnchors == [
+                ["sampleOffset": 0, "unixMs": 1_800_000_000_000],
+                ["sampleOffset": 8000, "unixMs": 1_800_000_020_000]
+            ])
+            assert(secondAnchors == [["sampleOffset": 0, "unixMs": 1_800_000_020_500]])
+
+            let restarted = WAVWriter(outputDir: dir, prefix: "sys", chunkDurationSeconds: 1)
+            assert(restarted.chunkIndex == 3)
+        } catch {
+            assertionFailure("capture timing case failed: \(error)")
+        }
+
         print("writer self-test OK")
     }
 }

@@ -24,7 +24,7 @@ import { tmpdir, homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { nanoid } from "nanoid";
 import type { Session, Config } from "./types.js";
-import { analyzeWavFileWithSamples } from "./audio-metrics.js";
+import { analyzeWavFileWithSamples, isBelowSpeechThreshold } from "./audio-metrics.js";
 import { generateDashboard } from "./dashboard.js";
 import { getTriggers } from "./triggers.js";
 import { sendMacNotification, type AttentionAlert } from "./attention.js";
@@ -95,8 +95,8 @@ export function createProgram(): Command {
 
   program
     .command("finalize")
-    .description("Finalize a stopped recording session")
-    .argument("<sessionDir>", "Session directory path")
+    .description("Finalize a stopped recording session with capture timestamps and echo filtering")
+    .argument("<sessionDir>", "Stopped session or preserved session to retry")
     .option("--background", "Run finalization in background")
     .action(async (sessionDir: string, opts: { background?: boolean }) => {
       if (opts.background) {
@@ -211,7 +211,7 @@ export function createProgram(): Command {
     });
   speakers
     .command("enroll-self")
-    .description("Record a short clip of your own voice and save it as your self voiceprint (for splitting \"Me\" from other speakers on mic-only recordings, e.g. phone calls)")
+    .description("Record and enroll your own voice for microphone diarization")
     .option("--seconds <n>", "Recording length in seconds", parsePositiveInteger, 20)
     .action(async (opts: { seconds?: number }) => {
       await runSpeakersEnrollSelf(opts.seconds ?? 20);
@@ -796,12 +796,10 @@ async function runDoctor(mode: "mic" | "full") {
   const micAnalyses = await Promise.all(micFiles.map((f) => analyzeWavFileWithSamples(join(sessionDir, f))));
   const sysAnalyses = await Promise.all(sysFiles.map((f) => analyzeWavFileWithSamples(join(sessionDir, f))));
 
-  const micMetrics = micAnalyses.filter((a) => a.ok).map((a) => a.metrics);
-  const sysMetrics = sysAnalyses.filter((a) => a.ok).map((a) => a.metrics);
   const unreadable = [...micAnalyses, ...sysAnalyses].filter((a) => !a.ok).length;
 
-  const loudMic = micMetrics.filter((m) => m.rmsDb >= config.micRmsThresholdDb);
-  const loudSys = sysMetrics.filter((m) => m.rmsDb >= config.sysRmsThresholdDb);
+  const loudMic = micAnalyses.filter((a) => a.ok && !isBelowSpeechThreshold("mic", a.metrics, config, a.samples));
+  const loudSys = sysAnalyses.filter((a) => a.ok && !isBelowSpeechThreshold("sys", a.metrics, config, a.samples));
 
   console.log(chalk.gray(`mic chunks: ${micFiles.length}, loud mic chunks: ${loudMic.length}`));
   if (mode === "full") {

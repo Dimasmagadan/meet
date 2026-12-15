@@ -1,5 +1,5 @@
 import { readdir } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { join } from "node:path";
 import { copyFile } from "node:fs/promises";
 import type { Session, Config, TranscriptEntry } from "./types.js";
@@ -7,20 +7,21 @@ import { loadConfig, resolveModelPath } from "./storage.js";
 import { transcribeChunk, parseChunkFilename } from "./transcriber.js";
 import {
   analyzeWavFileWithSamples,
+  passesSilenceGate,
   frameSizeForRate,
   frameRmsDb,
   computeMicEchoScore,
   type AudioMetrics,
 } from "./audio-metrics.js";
 import { filterEntries, type FinalChunkResult, type FilterConfig } from "./filters.js";
-import { chunkToTimestamp } from "./assembler.js";
+import { chunkToTimestamp, compareRecordedEntries } from "./assembler.js";
 import { makeDeadline, throttleHold, type PressureSensor } from "./system-monitor.js";
 import { MIC_OR_SYS_CHUNK_RE, sortChunkFilenames } from "./regex-utils.js";
 
 export async function copyLiveTranscript(outputFile: string): Promise<void> {
   const livePath = outputFile.replace(/transcript\.md$/, "transcript.live.md");
   if (existsSync(outputFile)) {
-    await copyFile(outputFile, livePath);
+    await copyFile(outputFile, livePath, constants.COPYFILE_EXCL);
   }
 }
 
@@ -84,8 +85,7 @@ export async function forEachAudibleChunk(
       continue;
     }
     const { metrics, samples } = analysis;
-    const threshold = parsed.source === "mic" ? config.micRmsThresholdDb : config.sysRmsThresholdDb;
-    const audible = metrics.rmsDb >= threshold;
+    const audible = passesSilenceGate(metrics.rmsDb, parsed.source, config, samples);
 
     await onChunk({ source: parsed.source, index: parsed.index, wav, wavPath, metrics, audible, samples }, done, total);
   }
@@ -103,6 +103,7 @@ export interface FinalPassResult {
   // must not mistake those outcomes for failed transcription merely because
   // they produce no markdown entry.
   completedKeys: Set<string>;
+  emptyFallbackKeys: Set<string>;
   // Keys of audible chunks whose transcription threw and had no live-text
   // fallback — i.e. genuine failures, not silence. An empty-text result from a
   // silent chunk is a successful silence verdict and must stay
@@ -128,6 +129,7 @@ export async function runFinalPass(
   const finalModelPath = resolveModelPath(config, "final");
   const results: FinalChunkResult[] = [];
   const completedKeys = new Set<string>();
+  const emptyFallbackKeys = new Set<string>();
   const failedKeys = new Set<string>();
   const echoCorrelatedMicIndices = new Set<number>();
 
@@ -147,11 +149,13 @@ export async function runFinalPass(
   await forEachAudibleChunk(session, config, async (chunk, done, total) => {
     await throttleHold(config, gate, "final pass", sensor ? { sensor } : {});
 
+    const key = `${chunk.source}-${String(chunk.index).padStart(3, "0")}`;
+
     if (chunk.unreadable) {
       // P2-2: an unreadable WAV is a failure, not a silence verdict — the key
       // must land in failedKeys (never completedKeys) so finalize preserves
       // the session directory and the recovery artifacts.
-      failedKeys.add(`${chunk.source}-${String(chunk.index).padStart(3, "0")}`);
+      failedKeys.add(key);
       onProgress?.(done, total);
       return;
     }
@@ -168,10 +172,15 @@ export async function runFinalPass(
         rmsDb: chunk.metrics.rmsDb,
         peakDb: chunk.metrics.peakDb,
       });
-      completedKeys.add(`${chunk.source}-${String(chunk.index).padStart(3, "0")}`);
+      completedKeys.add(key);
       onProgress?.(done, total);
       return;
     }
+
+    const liveEntry = liveEntries?.find(
+      (entry) => entry.source === chunk.source && entry.chunkIndex === chunk.index
+    );
+    const fallbackText = liveEntry?.text ?? "";
 
     try {
       const result = await transcribeChunk(chunk.wavPath, config, chunk.index, chunk.source, {
@@ -180,31 +189,41 @@ export async function runFinalPass(
         attendees: session.attendees,
       });
 
+      const useFallback = result.decoderEmpty && fallbackText.length > 0;
+      if (useFallback) emptyFallbackKeys.add(key);
+      else completedKeys.add(key);
+
+      const durationMs = Math.min(chunk.samples.length / 16, session.chunkDurationSeconds * 1000);
+      const segments = result.segments?.map(({ fromMs, toMs, text }) => ({
+        fromMs: Math.max(0, fromMs),
+        toMs: Math.min(toMs, durationMs),
+        text,
+      }));
+      const hasTimedText = segments?.length && segments.every(({ fromMs, toMs }) => fromMs < toMs);
+
       results.push({
         source: chunk.source,
         index: chunk.index,
         wav: chunk.wav,
-        text: result.text,
+        text: useFallback ? fallbackText : result.text,
+        audible: chunk.audible,
+        segments: hasTimedText ? segments : undefined,
         rmsDb: chunk.metrics.rmsDb,
         peakDb: chunk.metrics.peakDb,
       });
-      completedKeys.add(`${chunk.source}-${String(chunk.index).padStart(3, "0")}`);
     } catch {
-      const liveEntry = liveEntries?.find(
-        (e) => e.source === chunk.source && e.chunkIndex === chunk.index
-      );
-      const fallbackText = liveEntry?.text ?? "";
       // No live fallback and the chunk is audible: this is a failure, not a
       // silence verdict — record it so the caller can preserve the WAV and
       // warn instead of deleting unrecoverable audio silently.
       if (!fallbackText) {
-        failedKeys.add(`${chunk.source}-${String(chunk.index).padStart(3, "0")}`);
+        failedKeys.add(key);
       }
       results.push({
         source: chunk.source,
         index: chunk.index,
         wav: chunk.wav,
         text: fallbackText,
+        audible: chunk.audible,
         rmsDb: chunk.metrics.rmsDb,
         peakDb: chunk.metrics.peakDb,
       });
@@ -242,6 +261,7 @@ export async function runFinalPass(
   }
 
   const filterConfig: FilterConfig = {
+    silenceGate: config.silenceGate,
     micRmsThresholdDb: config.micRmsThresholdDb,
     micEchoCoverageThreshold: config.micEchoCoverageThreshold,
     micEchoFractionThreshold: config.micEchoFractionThreshold,
@@ -253,14 +273,21 @@ export async function runFinalPass(
     droppedEcho.map((r) => `${r.source}-${String(r.index).padStart(3, "0")}`)
   );
 
-  const entries = filtered
-    .filter((r) => r.text)
-    .map((r) => ({
-      source: r.source,
-      chunkIndex: r.index,
-      timestamp: chunkToTimestamp(r.index, session.chunkDurationSeconds, session.startedAt),
-      text: r.text,
-    }));
+  const entries = filtered.flatMap((result): TranscriptEntry[] => {
+    if (!result.text) return [];
+    const entry = {
+      source: result.source,
+      chunkIndex: result.index,
+      timestamp: chunkToTimestamp(result.index, session.chunkDurationSeconds, session.startedAt),
+      text: result.text,
+    };
+    return result.segments?.map(({ fromMs, toMs, text }) => ({
+      ...entry,
+      timestamp: chunkToTimestamp(result.index, session.chunkDurationSeconds, session.startedAt, fromMs),
+      text,
+      chunkSpan: { fromMs, toMs },
+    })) ?? [entry];
+  }).sort(compareRecordedEntries);
 
-  return { entries, droppedEchoKeys, completedKeys, failedKeys, echoCorrelatedMicIndices };
+  return { entries, droppedEchoKeys, completedKeys, emptyFallbackKeys, failedKeys, echoCorrelatedMicIndices };
 }

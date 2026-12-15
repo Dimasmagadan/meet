@@ -10,12 +10,12 @@ Local meeting transcription for macOS (Apple Silicon). Records mic + system audi
 - **Dual-channel capture** — mic (you) and system audio (others) recorded simultaneously
 - **Local transcription** — whisper.cpp with Metal GPU acceleration, no internet required
 - **Speaker diarization** — system audio labeled "Speaker 1", "Speaker 2", ... on the final pass (falls back to "Others" if diarization is off/unavailable); mic is always "Me"
-- **Mic echo attribution** — without a headset, mic audio that voice-matches a diarized speaker is dropped as echo or relabeled "Speaker N" instead of staying under "Me"
+- **Mic echo attribution** — each timed mic utterance is checked separately. A remote voice match is dropped when overlapping system audio already contains the same words, or relabeled to the remote speaker when the mic has the only copy.
 - **Live speaker labels** — with the cross-session registry enabled, each chunk is matched against known voices during recording (~0.3 s on-device per chunk), so named people show up live instead of "Others"
 - **Speaker rename** — `meet rename` swaps a diarized label for a real name across a finished meeting's output
 - **Talk-time stats** — per-speaker duration/percentage footer on every finalized transcript
 - **Live transcription** — chunks processed during recording, transcript written incrementally
-- **Final retranscription pass** — higher-quality model reprocesses all audio after recording stops
+- **Final retranscription pass** — the final model emits timestamped speech segments. Diarization assigns speakers to individual segments. With a current AudioCapture build, final timestamps include pauses and capture restarts.
 - **Parakeet A/B pass** (optional) — re-transcribes with Parakeet-TDT alongside whisper for manual quality comparison
 - **Custom vocabulary** — hot-reloadable `vocabulary.json` biases whisper toward rare names/jargon
 - **File import** — transcribe existing audio/video files (m4a, mp3, mp4, wav, etc.)
@@ -24,7 +24,7 @@ Local meeting transcription for macOS (Apple Silicon). Records mic + system audi
 - **Attention alerts** — macOS notification + terminal recap when someone says your name during a call
 - **Live extractive summary** — rolling `summary.md` next to `transcript.md`, resource-aware (pauses under load)
 - **Meeting index** (optional) — Summary/Decisions/Action Items via opencode, for both imports and live recordings
-- **Crash safety** — finalized chunks and transcript survive hard kills
+- **Crash safety** — finalized chunks and transcript survive hard kills. If the final model returns no text for a chunk with a live result, the transcript keeps the live text and the session keeps its audio for retry.
 - **Russian language** optimized (configurable for any language)
 
 ## Prerequisites
@@ -94,7 +94,7 @@ meet speakers name <id> <name>  Name a registry voice; backfills past meetings (
 meet speakers merge <keep> <drop>  Merge a duplicate registry voice into another
 meet speakers forget <id>       Drop a registry voice so it re-registers fresh
 meet speakers [suggest]         Registry list / copy-paste rename suggestions
-meet speakers enroll-self <n>   Enroll your own voiceprint into the registry
+meet speakers enroll-self       Record and enroll your own voice (optional --seconds <n>)
 meet bin-path                   Print resolved runner paths as JSON (used by the menu bar app)
 meet model [name]               List whisper models / hot-swap live (--final: finalization) model
 ```
@@ -278,7 +278,7 @@ Config file: `~/.meet/config.json` (written by `meet model`, read with defaults 
 | `calendarCapAutoExtendMaxLagChunks` | `2` | Queue lag above which a silent cap decision is deferred |
 | `calendarCapWarningLeadMinutes` | `5` | Warning window before the hard ceiling |
 | `finalRetranscribe` | `true` | Run high-quality final pass |
-| `silenceGate` | `true` | Skip silent chunks |
+| `silenceGate` | `true` | Skip quiet chunks unless five consecutive 20 ms frames reach the channel RMS threshold. Applies in live transcription, final passes, and recovery. |
 | `phrasebookPath` | `./phrasebook.json` | Custom phrase replacements |
 | `vocabularyPath` | `./vocabulary.json` | Custom whisper-prompt vocabulary (rare names/terms) |
 | `vocabularyReload` | `true` | Hot-reload the vocabulary file on change |

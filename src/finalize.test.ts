@@ -5,11 +5,13 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildBaseResults, mergeRecoveryEntries, runDiarizationStep, runMicDiarizationStep, applyLabelOverridesToTalkTime, filterStoredEntriesByAudio, finalizeSession, deriveMicSegmented, createDebouncedProgressWriter } from "./finalize.js";
-import { entriesFromSession } from "./assembler.js";
+import { entriesFromSession, formatRecordingTimestamp } from "./assembler.js";
 import { computeTalkTime } from "./talk-time.js";
+import { setSessionsDirForTest } from "./locks.js";
+import { loadRegistry, registerSpeaker, saveRegistry } from "./speaker-registry.js";
 import { writeAtomic } from "./storage.js";
 import { appendPostFinalizeNote } from "./summary.js";
-import { makeSilentWav, makeSineWav } from "./audio-metrics.js";
+import { makeBurstWav, makeSilentWav, makeSineWav } from "./audio-metrics.js";
 import { DEFAULT_CONFIG } from "./types.js";
 import type { EntryRecord, TranscriptEntry, Session, Config } from "./types.js";
 import type { TalkTimeStats } from "./talk-time.js";
@@ -152,6 +154,36 @@ test("filterStoredEntriesByAudio", async (t) => {
       ];
       const result = await filterStoredEntriesByAudio(entries, new Map(), session, DEFAULT_CONFIG);
       assert.deepStrictEqual(result, []);
+    } finally {
+      rmSync(sessionDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("keeps below-threshold stored text when silenceGate is disabled", async () => {
+    const sessionDir = mkdtempSync(join(tmpdir(), "meet-test-filter-stored-"));
+    try {
+      const entries: TranscriptEntry[] = [
+        { source: "sys", chunkIndex: 1, timestamp: "14:30:00", text: "quiet text" },
+      ];
+      const config = { ...DEFAULT_CONFIG, silenceGate: false, sysRmsThresholdDb: -50 };
+      const result = await filterStoredEntriesByAudio(entries, new Map([["sys-001", -51]]), makeSession(sessionDir), config);
+      assert.deepStrictEqual(result, entries);
+    } finally {
+      rmSync(sessionDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("rechecks the samples before discarding a below-threshold stored reply", async () => {
+    const sessionDir = mkdtempSync(join(tmpdir(), "meet-test-filter-stored-"));
+    try {
+      const pattern = new Array<number>(1500).fill(0);
+      pattern.fill(1, 600, 608);
+      writeFileSync(join(sessionDir, "sys-001.wav"), makeBurstWav(pattern, 20, 16000, 440, 0.003));
+      const entries: TranscriptEntry[] = [
+        { source: "sys", chunkIndex: 1, timestamp: "14:30:00", text: "Да." },
+      ];
+      const result = await filterStoredEntriesByAudio(entries, new Map([["sys-001", -75]]), makeSession(sessionDir), DEFAULT_CONFIG);
+      assert.deepStrictEqual(result, entries);
     } finally {
       rmSync(sessionDir, { recursive: true, force: true });
     }
@@ -359,6 +391,45 @@ test("runMicDiarizationStep", async (t) => {
   // exactly one remaining gate.
   const enabledConfig: Config = { ...DEFAULT_CONFIG, micDiarizationEnabled: true, speakerRegistryEnabled: true };
 
+  await t.test("a single mic cluster only updates an existing self voiceprint", async () => {
+    const sessionDir = mkdtempSync(join(tmpdir(), "meet-test-mic-diarize-"));
+    setSessionsDirForTest(sessionDir);
+    try {
+      const session = makeSession(sessionDir);
+      const analysisBin = join(sessionDir, "AudioAnalysis");
+      const speakerRegistryPath = join(sessionDir, "speakers-registry.json");
+      const config = {
+        ...enabledConfig, analysisBin, speakerRegistryPath,
+        lowerProcessPriority: false, gateHeavyPasses: false,
+      };
+      const embedding = new Array<number>(256).fill(0.0625);
+      const diarization = {
+        segments: [{ start: 0, end: 1, speaker: "1" }],
+        embeddings: { "1": embedding },
+      };
+      writeFileSync(analysisBin, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(diarization)}'\n`, { mode: 0o755 });
+      writeFileSync(join(sessionDir, "mic-001.wav"), makeSineWav(440, 16000, 16000, 0.9));
+
+      const warnings: string[] = [];
+      const first = await runMicDiarizationStep(session, config, entries, [], new Map(), {}, (msg) => warnings.push(msg), noop);
+      assert.deepStrictEqual(first.entries, entries);
+      assert.equal(existsSync(speakerRegistryPath), false);
+      assert.match(warnings.join("\n"), /meet speakers enroll-self/);
+
+      const registry = loadRegistry(speakerRegistryPath);
+      const enrolled = registerSpeaker(embedding, "<enroll-self>", registry, "diarizer-manager", undefined, true);
+      await saveRegistry(registry, speakerRegistryPath);
+      await runMicDiarizationStep(session, config, entries, [], new Map(), {}, assert.fail, noop);
+      const saved = loadRegistry(speakerRegistryPath);
+      assert.deepStrictEqual(saved.speakers.map(({ id, isSelf, matchCount }) => ({ id, isSelf, matchCount })), [
+        { id: enrolled.id, isSelf: true, matchCount: 1 },
+      ]);
+    } finally {
+      setSessionsDirForTest(null);
+      rmSync(sessionDir, { recursive: true, force: true });
+    }
+  });
+
   await t.test("skips when micDiarizationEnabled is off (the default)", async () => {
     const sessionDir = mkdtempSync(join(tmpdir(), "meet-test-mic-diarize-"));
     try {
@@ -535,6 +606,117 @@ test("applyLabelOverridesToTalkTime", async (t) => {
 // fabricated -Infinity, the final pass recorded a "successful silence
 // verdict", the unrecovered check re-read the same broken analyzer and
 // finalize deleted the session directory with the only recovery artifacts.
+test("finalize keeps quiet live text and audio for retry without restoring echo or filtered noise", async () => {
+  const savedHome = process.env.HOME;
+  const tempHome = mkdtempSync(join(tmpdir(), "meet-finalize-empty-"));
+  process.env.HOME = tempHome;
+  try {
+    const dir = join(tempHome, "session");
+    mkdirSync(dir);
+    mkdirSync(join(tempHome, ".meet"));
+    const outputFile = join(tempHome, "transcript.md");
+    const finalModelPath = join(tempHome, "model.bin");
+    const whisperBin = join(tempHome, "whisper");
+    writeFileSync(finalModelPath, "");
+    writeFileSync(whisperBin, `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-of" ]; then
+    case "$2" in
+      */sys-001) echo '{"transcription":[{"text":"common remote phrase","offsets":{"from":650,"to":950}}]}' > "$2.json" ;;
+      */mic-003) echo '{"transcription":[{"text":"[music]"}]}' > "$2.json" ;;
+      */mic-004) exit 1 ;;
+      *) echo '{"transcription":[]}' > "$2.json" ;;
+    esac
+    exit
+  fi
+  shift
+done
+`, { mode: 0o755 });
+    writeFileSync(join(tempHome, ".meet", "config.json"), JSON.stringify({
+      whisperBin, finalModelPath, finalRetranscribe: true, silenceGate: false,
+      normalizeForWhisper: false, gateHeavyPasses: false, lowerProcessPriority: false,
+      diarizationEnabled: false, parakeetComparePass: false, keepLiveTranscript: true,
+    }));
+
+    const records: EntryRecord[] = [
+      { source: "mic", index: 1, timestamp: "14:30:00", text: "common remote phrase", rmsDb: -60 },
+      { source: "mic", index: 2, timestamp: "14:30:30", text: "quiet live phrase", rmsDb: -60 },
+      { source: "mic", index: 3, timestamp: "14:31:00", text: "live hallucination", rmsDb: -60 },
+    ];
+    const chunks = [
+      ...records.map(({ source, index }) => ({ source, index, status: "done" as const })),
+      { source: "mic" as const, index: 4, status: "done" as const },
+      { source: "sys" as const, index: 1, status: "done" as const },
+    ].map((chunk) => ({ ...chunk, wav: `${chunk.source}-00${chunk.index}.wav` }));
+    for (const chunk of chunks) {
+      writeFileSync(join(dir, chunk.wav), makeSineWav(440, 16000, 16000, 0.001));
+    }
+    writeFileSync(join(dir, "entries.jsonl"), records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+    const session: Session = {
+      id: "test-empty-pass", title: "Empty pass", mode: "full",
+      startedAt: "2026-05-13T14:30:00.000Z", chunkDurationSeconds: 30,
+      sessionDir: dir, outputFile, capturePid: null, status: "stopped",
+      processedChunks: chunks, lastError: null, autoStopReason: null,
+      latestProcessedOffsetSeconds: 0, lastMeaningfulTextAtOffsetSeconds: null,
+      hasMeaningfulText: true, tags: [],
+    };
+    const startedAt = Date.parse(session.startedAt);
+    writeFileSync(join(dir, "sys-001.wav.timing.json"), JSON.stringify([
+      { sampleOffset: 0, unixMs: startedAt + 4000 },
+      { sampleOffset: 8000, unixMs: startedAt + 43000 },
+    ]));
+    writeFileSync(join(dir, "mic-002.wav.timing.json"), JSON.stringify([
+      { sampleOffset: 0, unixMs: startedAt + 120000 },
+    ]));
+    await writeAtomic(join(dir, "session.json"), JSON.stringify(session));
+
+    const originalDraft = "# Original live draft\n";
+    writeFileSync(outputFile, originalDraft);
+    const options = { foreground: true, pauseForActiveRecording: false };
+    const first = await finalizeSession(dir, options);
+    assert.deepStrictEqual(first.entries.map(({ source, text }) => [source, text]), [
+      ["sys", "common remote phrase"],
+      ["mic", "quiet live phrase"],
+    ]);
+    assert.deepStrictEqual(first.entries.map(({ timestamp }) => timestamp), [
+      formatRecordingTimestamp(startedAt + 43150),
+      formatRecordingTimestamp(startedAt + 120000),
+    ]);
+    assert.match(first.session.lastError ?? "", /unrecovered audio in chunks: mic-004/);
+    assert.match(first.session.lastError ?? "", /kept live text for chunks: mic-002/);
+    assert.ok(existsSync(join(dir, "mic-002.wav")));
+    assert.ok(existsSync(join(dir, "mic-004.wav")));
+
+    rmSync(join(dir, "entries.jsonl"));
+    const preserved = await finalizeSession(dir, options);
+    assert.deepStrictEqual(preserved.entries.find(({ text }) => text === "quiet live phrase"), first.entries[1]);
+
+    writeFileSync(whisperBin, `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-of" ]; then
+    case "$2" in
+      */mic-001|*/sys-001) echo '{"transcription":[{"text":"common remote phrase","offsets":{"from":650,"to":950}}]}' > "$2.json" ;;
+      */mic-003) echo '{"transcription":[{"text":"[music]"}]}' > "$2.json" ;;
+      *) echo '{"transcription":[{"text":"recovered final text"}]}' > "$2.json" ;;
+    esac
+    exit
+  fi
+  shift
+done
+`);
+    const retry = await finalizeSession(dir, options);
+    assert.equal(retry.session.status, "done");
+    assert.equal(retry.session.lastError, null);
+    assert.match(await readFile(outputFile, "utf-8"), /recovered final text/);
+    assert.equal(await readFile(join(tempHome, "transcript.live.md"), "utf-8"), originalDraft);
+    assert.equal(existsSync(dir), false);
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
 test("finalize preserves the session when a chunk WAV is unreadable", async () => {
   // finalizeSession resolves ~/.meet via homedir() — point HOME at a temp dir
   // so the config (absent → DEFAULT_CONFIG), the model paths and the locks

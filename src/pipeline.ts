@@ -242,7 +242,7 @@ export class Pipeline {
         // fabricated silence; the transcription below surfaces a real error
         // if the file is genuinely broken.
         if (analysis.ok) {
-          const warning = this.healthMonitor.recordChunk(item.source, item.index, analysis.metrics);
+          const warning = this.healthMonitor.recordChunk(item.source, item.index, analysis.metrics, analysis.samples);
           if (warning && this.onHealthWarning) {
             this.onHealthWarning(warning);
           }

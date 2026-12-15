@@ -3,8 +3,10 @@ import { strict as assert } from "node:assert";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { assignSpeakers, concatSysChunks } from "./diarization.js";
 import { runFinalPass } from "./final-pass.js";
-import { makeSilentWav, makeSineWav } from "./audio-metrics.js";
+import { transcribeChunk } from "./transcriber.js";
+import { makeBurstWav, makeSilentWav, makeSineWav } from "./audio-metrics.js";
 import { DEFAULT_CONFIG } from "./types.js";
 import type { Session, Config } from "./types.js";
 import type { ResourcePressure, PressureSensor } from "./system-monitor.js";
@@ -167,7 +169,7 @@ test("runFinalPass — failure accounting", async (t) => {
     const { session, config } = setup();
     try {
       const whisperBin = join(dir, "empty-whisper.sh");
-      writeFileSync(whisperBin, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-of\" ]; then : > \"$2.txt\"; fi\n  shift\ndone\n");
+      writeFileSync(whisperBin, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-of\" ]; then echo '{\"transcription\":[]}' > \"$2.json\"; fi\n  shift\ndone\n");
       chmodSync(whisperBin, 0o755);
       const result = await runFinalPass(session, { ...config, whisperBin });
       assert.deepStrictEqual(result.entries, []);
@@ -196,6 +198,82 @@ test("runFinalPass — unreadable WAV routes to failedKeys", async () => {
     assert.ok(failedKeys.has("mic-001"), "unreadable chunk must land in failedKeys");
     assert.ok(!completedKeys.has("mic-001"), "unreadable chunk must not be a completed silence verdict");
     assert.strictEqual(entries.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("live and final passes transcribe brief quiet activity in a 30-second window", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "meet-finalpass-brief-audio-"));
+  try {
+    const pattern = new Array<number>(1500).fill(0);
+    pattern.fill(1, 600, 608);
+    const wavPath = join(dir, "mic-001.wav");
+    writeFileSync(wavPath, makeBurstWav(pattern, 20, 16000, 440, 0.003));
+    writeFileSync(join(dir, "mic-002.wav"), makeSilentWav(480000));
+    const whisperBin = join(dir, "whisper");
+    writeFileSync(whisperBin, [
+      "#!/bin/sh",
+      'while [ "$#" -gt 0 ]; do',
+      '  case "$1" in',
+      '    -oj) json=1 ;;',
+      '    -of) if [ "$json" = 1 ]; then',
+      `      echo '{"transcription":[{"offsets":{"from":12000,"to":12160},"text":"Да."}]}' > "$2.json"`,
+      '    else',
+      '      echo "Да." > "$2.txt"',
+      '    fi; exit ;;',
+      '  esac',
+      '  shift',
+      'done',
+    ].join("\n"), { mode: 0o755 });
+    const config = { ...DEFAULT_CONFIG, whisperBin, lowerProcessPriority: false, gateHeavyPasses: false };
+    const session = { ...makeSession(dir), chunkDurationSeconds: 30 };
+    const live = await transcribeChunk(wavPath, config, 1, "mic");
+    const final = await runFinalPass(session, config);
+    assert.ok((live.metrics?.rmsDb ?? Infinity) < config.micRmsThresholdDb);
+    assert.equal(live.text, "Да.");
+    assert.deepStrictEqual(final.entries.map(({ chunkIndex, text }) => [chunkIndex, text]), [[1, "Да."]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("final JSON segments keep their chunk identity and use PCM offsets for speaker labels", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "meet-finalpass-segments-"));
+  try {
+    writeFileSync(join(dir, "sys-001.wav"), makeSilentWav(8000));
+    writeFileSync(join(dir, "sys-003.wav"), makeSineWav(440, 32000, 16000, 0.3));
+    const whisperBin = join(dir, "whisper");
+    const payload = {
+      transcription: [
+        { offsets: { from: 100, to: 900 }, text: "Согласуем?" },
+        { offsets: { from: 1400, to: 1950 }, text: "Нет." },
+      ],
+    };
+    const output = "echo '" + JSON.stringify(payload) + "' > \"$2.json\"";
+    writeFileSync(whisperBin, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-of\" ]; then " + output + "; exit; fi\n  shift\ndone\n", { mode: 0o755 });
+    const session = { ...makeSession(dir), chunkDurationSeconds: 30 };
+    const config = {
+      ...DEFAULT_CONFIG, whisperBin, gateHeavyPasses: false,
+      lowerProcessPriority: false, normalizeForWhisper: false,
+    };
+    const { entries } = await runFinalPass(session, config);
+    const { offsets } = await concatSysChunks(dir);
+    assert.deepStrictEqual(offsets.get(3), { start: 0.5, end: 2.5 });
+    const speakers = [
+      { speaker: "A", start: 0.5, end: 1.5 },
+      { speaker: "B", start: 1.5, end: 2.5 },
+    ];
+    const labeled = assignSpeakers(entries, speakers, offsets);
+    assert.deepStrictEqual(labeled.map(({ chunkIndex, chunkSpan, speaker, text }) => (
+      { chunkIndex, chunkSpan, speaker, text }
+    )), [
+      { chunkIndex: 3, chunkSpan: { fromMs: 100, toMs: 900 }, speaker: "Speaker 1", text: "Согласуем?" },
+      { chunkIndex: 3, chunkSpan: { fromMs: 1400, toMs: 1950 }, speaker: "Speaker 2", text: "Нет." },
+    ]);
+    assert.notEqual(labeled[0].timestamp, labeled[1].timestamp);
+    const crossing = { ...entries[0], chunkSpan: { fromMs: 500, toMs: 1500 } };
+    assert.equal(assignSpeakers([crossing], speakers, offsets)[0].speaker, "Unknown");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

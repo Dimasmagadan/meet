@@ -6,9 +6,10 @@ import type { Session, Config, TranscriptEntry, FinalizeProgress, EntryRecord } 
 import { loadConfig, resolveModelPath, resolveAnalysisBin, writeAtomic } from "./storage.js";
 import { Pipeline } from "./pipeline.js";
 import { copyLiveTranscript, runFinalPass } from "./final-pass.js";
-import { entriesFromSession, rewriteMarkdown, parseTranscriptEntries, transcriptEntriesToMap } from "./assembler.js";
+import { entriesFromSession, compareRecordedEntries, rewriteMarkdown, parseTranscriptEntries, transcriptEntriesToMap } from "./assembler.js";
 import { acquireFinalizerLock, releaseFinalizerLock, isActiveRecording, acquireGlobalFinalPassLock, releaseGlobalFinalPassLock, readGlobalFinalPassLock, acquireRegistryLock, releaseRegistryLock } from "./locks.js";
-import { analyzeWavFileWithSamples } from "./audio-metrics.js";
+import { analyzeWavFileWithSamples, passesSilenceGate } from "./audio-metrics.js";
+import { applyCaptureTiming, readCaptureTiming } from "./capture-timing.js";
 import { readEntryRecords } from "./entries-store.js";
 import { concatSysChunks, concatMicChunks, runDiarizer, assignSpeakers, assignLabeledSpeakers, relabelSegments, cleanupSysConcat, cleanupMicConcat, buildSpeakerLabelMap, buildEmbeddingsByLabel, computeChunkOffsets, mergeMicClustersWithSys, type DiarSegment, type ChunkOffset } from "./diarization.js";
 import { runDiarizationAbPass } from "./diarization-ab.js";
@@ -20,7 +21,7 @@ import { runParakeetPass } from "./parakeet-pass.js";
 import { appendPostFinalizeNote } from "./summary.js";
 import { runOpencodeIndex } from "./opencode.js";
 import { makeDeadline, throttleHold, type PressureSensor } from "./system-monitor.js";
-import { loadRegistry, saveRegistry, applyRegistryToSpeakers, appendMatchesLog, matchesLogPath, matchSelf, registerSpeaker, centroidsOf, cosineSimilarity, type SpeakerBackend } from "./speaker-registry.js";
+import { loadRegistry, saveRegistry, applyRegistryToSpeakers, appendMatchesLog, matchesLogPath, matchSelf, type SpeakerBackend } from "./speaker-registry.js";
 
 // Re-applies the registry's display-name overrides to the Talk Time footer
 // rows. `computeTalkTime` reads canonical "Speaker N" labels off the segments
@@ -119,16 +120,17 @@ async function filterEntriesByAudio(
   session: Session,
   config: Config,
 ): Promise<TranscriptEntry[]> {
+  if (!config.silenceGate) return entries;
+
   const filtered: TranscriptEntry[] = [];
 
   for (const entry of entries) {
     const wav = `${entry.source}-${String(entry.chunkIndex).padStart(3, "0")}.wav`;
     const wavPath = join(session.sessionDir, wav);
-    const threshold = entry.source === "mic" ? config.micRmsThresholdDb : config.sysRmsThresholdDb;
     const analysis = await analyzeWavFileWithSamples(wavPath);
     // P2-2: a WAV whose contents cannot be read is never evidence of silence
     // (fail closed) — keep the entry rather than drop it on an I/O error.
-    if (!analysis.ok || analysis.metrics.rmsDb >= threshold) {
+    if (!analysis.ok || passesSilenceGate(analysis.metrics.rmsDb, entry.source, config, analysis.samples)) {
       filtered.push(entry);
     }
   }
@@ -170,24 +172,25 @@ export async function filterStoredEntriesByAudio(
       }
     }
 
-    const key = `${source}-${indexKey}`;
-    const threshold = source === "mic" ? config.micRmsThresholdDb : config.sysRmsThresholdDb;
-    let rmsDb = stored.get(key);
-    if (rmsDb === undefined) {
-      // No entries.jsonl record for this chunk (crashed/partial run) — analyze
-      // the WAV directly instead of assuming silence, which previously dropped
-      // the chunk (and, downstream, its WAV) unconditionally.
-      const wavPath = join(session.sessionDir, `${key}.wav`);
-      const analysis = existsSync(wavPath) ? await analyzeWavFileWithSamples(wavPath) : null;
-      // P2-2: unreadable is not silence (fail closed) — keep the entry.
-      rmsDb = analysis === null
-        ? -Infinity
-        : analysis.ok
-          ? analysis.metrics.rmsDb
-          : Number.POSITIVE_INFINITY;
+    const recoveredEntry = source === entry.source ? entry : { ...entry, source };
+    if (!config.silenceGate) {
+      filtered.push(recoveredEntry);
+      continue;
     }
-    if (rmsDb >= threshold) {
-      filtered.push(source === entry.source ? entry : { ...entry, source });
+
+    const key = `${source}-${indexKey}`;
+    const storedRms = stored.get(key);
+    if (storedRms !== undefined && passesSilenceGate(storedRms, source, config)) {
+      filtered.push(recoveredEntry);
+      continue;
+    }
+
+    // The stored whole-window RMS cannot rule out a short burst of speech.
+    const wavPath = join(session.sessionDir, `${key}.wav`);
+    if (!existsSync(wavPath)) continue;
+    const analysis = await analyzeWavFileWithSamples(wavPath);
+    if (!analysis.ok || passesSilenceGate(analysis.metrics.rmsDb, source, config, analysis.samples)) {
+      filtered.push(recoveredEntry);
     }
   }
 
@@ -232,11 +235,13 @@ export function mergeRecoveryEntries(
   baseResults: Map<string, string>,
 ): TranscriptEntry[] {
   const covered = new Set(sessionEntries.map((e) => `${e.source}-${String(e.chunkIndex).padStart(3, "0")}`));
+  const fallbackText = transcriptEntriesToMap(fallbackEntries);
   for (const fb of fallbackEntries) {
     const key = `${fb.source}-${String(fb.chunkIndex).padStart(3, "0")}`;
     if (covered.has(key) || !fb.text) continue;
-    if (!baseResults.has(key)) baseResults.set(key, fb.text);
-    sessionEntries.push(fb);
+    const text = fallbackText.get(key) ?? fb.text;
+    if (!baseResults.has(key)) baseResults.set(key, text);
+    sessionEntries.push({ ...fb, text });
     covered.add(key);
   }
   sessionEntries.sort((a, b) => {
@@ -564,9 +569,8 @@ export function warnSysChannelDead(
 // else -> fresh "Speaker N"), so both channels share one numbering.
 // Splits mic clusters into "Me" (matched against an isSelf-flagged registry
 // voiceprint) vs. "Speaker N" (fresh labels registered cross-session like sys
-// speakers, same cross-session registry). Bootstraps the self voiceprint
-// automatically the first time a normal (single-voice) mic channel is
-// diarized — `meet speakers enroll-self` is the on-demand path. Mutates
+// speakers, same cross-session registry). Uses the self voiceprint recorded by
+// `meet speakers enroll-self`. Mutates
 // `speakersRecord` in place with the same shape the sys path writes, so
 // `meet rename` / `meet speakers suggest` work on mic-derived speakers for
 // free. Fails open: any error leaves entries unmodified, mirrors
@@ -620,37 +624,19 @@ export async function runMicDiarizationStep(
       }
       const registry = loadRegistry(config.speakerRegistryPath);
 
-      if (rawIds.length === 1) {
-        // Whole mic channel is one voice — safe ground truth for "me" only if
-        // that voice isn't already known as a remote speaker. A meeting where
-        // the user never spoke and the remote party's bleed dominated the mic
-        // would otherwise enroll the remote voice as self and poison every
-        // later self match.
-        const emb = rawEmbeddings[rawIds[0]];
-        if (Array.isArray(emb) && emb.length > 0) {
-          const existing = matchSelf(emb, registry, threshold, backend);
-          if (existing) {
-            existing.speaker.matchCount += 1;
-          } else if (!registry.speakers.some((s) => s.isSelf && s.backend === backend && !s.quarantined)) {
-            const knownRemote = registry.speakers.some(
-              (s) => !s.isSelf && !s.quarantined && centroidsOf(s).some((c) => cosineSimilarity(emb, c) >= threshold),
-            );
-            if (knownRemote) {
-              warn("Mic channel is dominated by a voice already registered as a remote speaker — not enrolling it as self, keeping all mic entries as \"Me\"");
-              return none;
-            }
-            registerSpeaker(emb, session.id, registry, backend, () => new Date(), true);
-            log("Enrolled self voice from this meeting's mic channel");
-          }
-          await saveRegistry(registry, config.speakerRegistryPath);
-        }
+      const hasSelf = registry.speakers.some((s) => s.isSelf && s.backend === backend && !s.quarantined);
+      if (!hasSelf) {
+        warn('Mic diarization requires a self voiceprint. Run `meet speakers enroll-self`. Keeping mic labels as recorded.');
         return none;
       }
 
-      // Multiple raw clusters on mic — need a known self voiceprint to split them.
-      const hasSelf = registry.speakers.some((s) => s.isSelf && s.backend === backend && !s.quarantined);
-      if (!hasSelf) {
-        warn("Mic channel has multiple voices but no enrolled self voice yet — run `meet speakers enroll-self`, keeping all mic entries as \"Me\" for now");
+      if (rawIds.length === 1) {
+        const emb = rawEmbeddings[rawIds[0]];
+        const existing = emb ? matchSelf(emb, registry, threshold, backend) : null;
+        if (existing) {
+          existing.speaker.matchCount += 1;
+          await saveRegistry(registry, config.speakerRegistryPath);
+        }
         return none;
       }
 
@@ -831,8 +817,18 @@ async function runParakeetComparisonStep(
     const entryAssignments = speakersRecord.entryAssignments as
       | Array<{ source?: "mic" | "sys"; chunkIndex: number; speaker: string | null }>
       | undefined;
+    const labelsByChunk = new Map<string, Set<string | null>>();
     for (const assignment of entryAssignments ?? []) {
-      if (assignment.speaker) speakerByChunk.set(`${assignment.source ?? "sys"}-${assignment.chunkIndex}`, assignment.speaker);
+      const key = `${assignment.source ?? "sys"}-${assignment.chunkIndex}`;
+      const labels = labelsByChunk.get(key) ?? new Set();
+      labels.add(assignment.speaker);
+      labelsByChunk.set(key, labels);
+    }
+    for (const [key, labels] of labelsByChunk) {
+      if (labels.size > 1) speakerByChunk.set(key, "Unknown");
+      else for (const label of labels) {
+        if (label) speakerByChunk.set(key, label);
+      }
     }
 
     const result = await runParakeetPass(session, config, speakerByChunk, (done, total) => {
@@ -845,7 +841,8 @@ async function runParakeetComparisonStep(
     }
 
     const parakeetPath = session.outputFile.replace(/transcript\.md$/, "transcript.parakeet.md");
-    await rewriteMarkdown(parakeetPath, `${session.title} — Parakeet A/B`, session.startedAt, result.entries);
+    const entries = applyCaptureTiming(result.entries, session, await readCaptureTiming(session.sessionDir));
+    await rewriteMarkdown(parakeetPath, `${session.title} — Parakeet A/B`, session.startedAt, entries);
 
     const abReport = {
       date: new Date().toISOString(),
@@ -933,17 +930,18 @@ export async function finalizeSession(
     const storedRecords = await readEntryRecords(sessionDir);
     const storedRmsMap = new Map(storedRecords.map((r) => [`${r.source}-${String(r.index).padStart(3, "0")}`, r.rmsDb]));
 
-    let fallbackEntries: TranscriptEntry[] = [];
+    const captureTiming = await readCaptureTiming(sessionDir);
+    const finalEntriesPath = join(sessionDir, "final-entries.json");
+    let fallbackEntries: TranscriptEntry[];
     try {
-      // Always parse transcript.md when present, not just when entries.jsonl is
-      // completely empty — a crashed/interrupted run can leave entries.jsonl
-      // non-empty but missing entries markdown still has (buildBaseResults'
-      // JSONL-over-markdown precedence makes this a safe merge either way).
+      // A capture-clock timestamp cannot be inverted into a chunk index after
+      // a pause. Keep the explicit indices for retries in the session folder.
+      fallbackEntries = JSON.parse(await readFile(finalEntriesPath, "utf-8")) as TranscriptEntry[];
+      if (!Array.isArray(fallbackEntries)) throw new Error("Invalid final entries");
+    } catch {
       const existing = await readFile(session.outputFile, "utf-8").catch(() => "");
-      if (existing) {
-        fallbackEntries = parseTranscriptEntries(existing, { chunkDurationSeconds: session.chunkDurationSeconds, startedAt: session.startedAt });
-      }
-    } catch {}
+      fallbackEntries = parseTranscriptEntries(existing, session);
+    }
 
     let entries: TranscriptEntry[];
 
@@ -982,6 +980,7 @@ export async function finalizeSession(
     let echoCorrelatedMicIndices: Set<number> | null = null;
     let finalPassCompletedKeys = new Set<string>();
     let finalPassFailedKeys = new Set<string>();
+    let emptyFallbackKeys = new Set<string>();
     try {
       if (config.finalRetranscribe) {
         if (!existsSync(finalModelPath)) {
@@ -1009,8 +1008,9 @@ export async function finalizeSession(
             echoCorrelatedMicIndices = finalPassResult.echoCorrelatedMicIndices;
             finalPassCompletedKeys = finalPassResult.completedKeys;
             finalPassFailedKeys = finalPassResult.failedKeys;
+            emptyFallbackKeys = finalPassResult.emptyFallbackKeys;
             if (finalPassFailedKeys.size > 0) {
-              warn(`Final pass failed on ${finalPassFailedKeys.size} audible chunk(s) with no live fallback: ${[...finalPassFailedKeys].sort().join(", ")}`);
+              warn(`Final pass failed on ${finalPassFailedKeys.size} chunk(s) with no live fallback: ${[...finalPassFailedKeys].sort().join(", ")}`);
             }
             finalPassWallMs = Date.now() - finalPassStartedAt;
           } catch (err) {
@@ -1049,10 +1049,7 @@ export async function finalizeSession(
       }
       if (restoredEntries.length > 0) {
         warn(`Final pass is missing ${restoredEntries.length} entries present in the live/stored transcript (not echo-filtered, not an empty final-pass verdict); restoring from base`);
-        entries = [...entries, ...restoredEntries].sort((a, b) => {
-          if (a.chunkIndex !== b.chunkIndex) return a.chunkIndex - b.chunkIndex;
-          return a.source === "mic" ? -1 : 1;
-        });
+        entries = [...entries, ...restoredEntries].sort(compareRecordedEntries);
       }
 
       if (entries.length > 0) {
@@ -1076,8 +1073,8 @@ export async function finalizeSession(
 
         // Mic-channel echo attribution: no-headset calls leak the remote party
         // into the mic where P1/P2 text/echoFraction filtering can miss it.
-        // Voice-matches the surviving mic chunks against the sys speakers and
-        // drops (sys text already covers it) or relabels them into the same
+        // Voice-matches the surviving mic utterances against the sys speakers
+        // and drops covered echoes or relabels them into the same
         // "Speaker N" space. No-ops unless sys diarization found speakers.
         // Skipped when mic diarization just split the channel — its segment-
         // level labels already cover those chunks, and a second attribution
@@ -1143,6 +1140,10 @@ export async function finalizeSession(
           warn(`speakers.json write failed: ${err instanceof Error ? err.message : String(err)}`);
         });
 
+        entries = applyCaptureTiming(entries, session, captureTiming);
+        if (captureTiming.size > 0) {
+          await writeAtomic(finalEntriesPath, JSON.stringify(entries));
+        }
         await rewriteMarkdown(session.outputFile, session.title, session.startedAt, entries, talkTime);
 
         // Post-finalize note: stamp summary.md (if present) so the reader knows
@@ -1170,15 +1171,8 @@ export async function finalizeSession(
     }
 
     // Cancel any still-pending debounced progress flush before the terminal
-    // writes below (including the later error write if unrecoveredKeys is
-    // non-empty) — otherwise it can fire mid `rm(sessionDir)` or clobber
-    // whichever terminal status wins the race (N3). Awaited: an in-flight
-    // write must not land after the terminal session.json (P3 row 9).
+    // session write so a late progress update cannot overwrite the final status.
     await progressWriter.dispose();
-
-    session.status = "done";
-    session.finalize = makeProgress("done", entries.length, entries.length);
-    await writeAtomic(join(sessionDir, "session.json"), JSON.stringify(session, null, 2));
 
     // Only explicit failures and WAVs with no success record are unrecovered.
     // A successful Whisper call may clean to empty text, so missing markdown
@@ -1192,7 +1186,7 @@ export async function finalizeSession(
     ]);
     const unrecoveredKeys: string[] = [];
     const considerKey = async (source: "mic" | "sys", key: string, wavFile: string): Promise<void> => {
-      if (recoveredKeys.has(key) || unrecoveredKeys.includes(key)) return;
+      if (recoveredKeys.has(key) || droppedEchoKeys.has(key) || unrecoveredKeys.includes(key)) return;
       const wavPath = join(sessionDir, wavFile);
       if (!existsSync(wavPath)) return;
       const analysis = await analyzeWavFileWithSamples(wavPath);
@@ -1203,15 +1197,15 @@ export async function finalizeSession(
         unrecoveredKeys.push(key);
         return;
       }
-      const threshold = source === "mic" ? config.micRmsThresholdDb : config.sysRmsThresholdDb;
-      if (analysis.metrics.rmsDb >= threshold) unrecoveredKeys.push(key);
+      if (passesSilenceGate(analysis.metrics.rmsDb, source, config, analysis.samples)) unrecoveredKeys.push(key);
     };
     for (const chunk of session.processedChunks) {
       if (chunk.status !== "failed") continue;
-      await considerKey(chunk.source, `${chunk.source}-${String(chunk.index).padStart(3, "0")}`, chunk.wav);
+      const key = `${chunk.source}-${String(chunk.index).padStart(3, "0")}`;
+      if (!finalPassCompletedKeys.has(key)) await considerKey(chunk.source, key, chunk.wav);
     }
     for (const key of finalPassFailedKeys) {
-      if (successfulKeys.has(key)) continue;
+      // Older live sessions could mark a short utterance done without decoding it.
       const [source] = key.split("-");
       if (source !== "mic" && source !== "sys") continue;
       await considerKey(source, key, `${key}.wav`);
@@ -1227,13 +1221,24 @@ export async function finalizeSession(
       }
     } catch {}
 
+    const retainedFallbackKeys = [...emptyFallbackKeys].filter((key) => recoveredKeys.has(key)).sort();
+    const retryReasons: string[] = [];
     if (unrecoveredKeys.length > 0) {
-      unrecoveredKeys.sort();
-      session.status = "error";
-      session.lastError = `unrecovered audible audio in chunks: ${unrecoveredKeys.join(", ")}`;
-      session.finalize = makeProgress("error", entries.length, entries.length, session.lastError);
-      await writeAtomic(join(sessionDir, "session.json"), JSON.stringify(session, null, 2));
-      warn(`Preserving ${sessionDir}: audible chunks with no recovered text: ${unrecoveredKeys.join(", ")}`);
+      const audio = config.silenceGate ? "audible audio" : "audio";
+      retryReasons.push(`unrecovered ${audio} in chunks: ${unrecoveredKeys.sort().join(", ")}`);
+    }
+    if (retainedFallbackKeys.length > 0) {
+      retryReasons.push(`empty final transcription, kept live text for chunks: ${retainedFallbackKeys.join(", ")}`);
+    }
+
+    const needsRetry = retryReasons.length > 0;
+    session.status = needsRetry ? "error" : "done";
+    session.lastError = needsRetry ? retryReasons.join(". ") : null;
+    session.finalize = makeProgress(session.status, entries.length, entries.length, session.lastError);
+    await writeAtomic(join(sessionDir, "session.json"), JSON.stringify(session, null, 2));
+
+    if (needsRetry) {
+      warn(`Preserving ${sessionDir}: ${session.lastError}`);
     } else {
       await rm(sessionDir, { recursive: true, force: true }).catch(() => {});
     }

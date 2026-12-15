@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import type { Config, Session, TranscriptEntry } from "./types.js";
 import type { ChunkOffset, DiarSegment } from "./diarization.js";
 import { cleanupMicConcat, concatMicChunks } from "./diarization.js";
@@ -13,24 +14,12 @@ import {
   type SpeakerBackend,
   type SpeakerRegistry,
 } from "./speaker-registry.js";
-import { coverageRatio, isDuplicate, tokenize } from "./filters.js";
+import { coverageRatio, hasTimedSysCounterpart, isDuplicate, tokenize } from "./filters.js";
+import { analyzeWavFileWithSamples, makeWavHeader } from "./audio-metrics.js";
+import type { WhisperSegment } from "./whisper-segments.js";
 
-// Mic-channel echo attribution (finalize-time). Without a headset the remote
-// party's voice plays through the speakers and leaks into the mic, where it is
-// transcribed and labeled "Me". The P1/P2 echo filters
-// (SPEC_MIC_ECHO_FILTERING_2026-08-05) only drop chunks that are *entirely*
-// echo (text coverage / echoFraction); mixed chunks and whisper rendering
-// mismatches keep the wrong label. This step voice-matches the surviving mic
-// chunks against the per-speaker embeddings sys diarization already produced:
-// a confident match to a remote speaker means the mic chunk carries that
-// speaker's voice, not the user's — the entry is dropped when the sys text
-// already covers the content, or relabeled "Me" -> "Speaker N" when it
-// doesn't (the sys transcription missed or mangled that utterance).
-//
-// Strictly read-only against the speaker registry: echo-degraded voiceprints
-// must never feed centroid updates or match counts (the sys side of the same
-// meeting already did the registry work with clean embeddings).
-
+// Voice attribution is read-only against the registry. The system channel
+// already updates speaker centroids from cleaner audio.
 const BACKEND: SpeakerBackend = "diarizer-manager";
 
 // Chunk-level voiceprints compared against single-speaker centroids are
@@ -110,6 +99,28 @@ export function hasSysCounterpart(
   return coverageRatio(tokenize(micText), neighbourhood) >= coverageThreshold;
 }
 
+async function embedMicEntry(config: Config, wavPath: string, span: TranscriptEntry["chunkSpan"]): Promise<number[]> {
+  if (!span) return runEmbedder(config, wavPath);
+
+  const analysis = await analyzeWavFileWithSamples(wavPath);
+  if (!analysis.ok) throw new Error("Unable to read mic WAV");
+  const sampleRate = 16000;
+  const from = Math.floor(span.fromMs * sampleRate / 1000);
+  const to = Math.ceil(span.toMs * sampleRate / 1000);
+  const samples = analysis.samples.subarray(from, to);
+  if (samples.length === 0) return [];
+
+  const clipDir = await mkdtemp(join(dirname(wavPath), "mic-echo-"));
+  try {
+    const clip = join(clipDir, basename(wavPath));
+    const pcm = Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength);
+    await writeFile(clip, Buffer.concat([makeWavHeader(pcm.length, sampleRate, 1, 16), pcm]));
+    return await runEmbedder(config, clip);
+  } finally {
+    await rm(clipDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export interface MicEchoAttributionOutcome {
   entries: TranscriptEntry[];
   // Mic-concat-timeline segments for the Talk Time footer; empty unless at
@@ -155,8 +166,7 @@ export async function runMicEchoAttributionStep(
   // (P1/P2). Those chunks never reach `entries` (candidates below), so they
   // can't be attributed/relabeled here — but buildMicSegments still needs
   // them excluded, or a loud dropped chunk gets a "Me" span from its RMS
-  // record alone even though the final pass already decided it wasn't the
-  // user's speech (N1).
+  // record alone. Add chunks here when this pass drops all of their entries.
   droppedEchoKeys: Set<string> = new Set(),
 ): Promise<MicEchoAttributionOutcome> {
   const none: MicEchoAttributionOutcome = { entries, micSegments: [], relabeled: 0, dropped: 0, attributedKeys: new Set() };
@@ -165,31 +175,39 @@ export async function runMicEchoAttributionStep(
   if (speakerEmbeddings.size === 0) return none;
 
   const sysTextByIndex = new Map<number, string>();
-  for (const e of entries) {
-    if (e.source === "sys" && e.text) sysTextByIndex.set(e.chunkIndex, e.text);
+  const sysSegmentsByIndex = new Map<number, WhisperSegment[]>();
+  const micEntriesByIndex = new Map<number, TranscriptEntry[]>();
+  for (const entry of entries) {
+    if (!entry.text) continue;
+    if (entry.source === "sys") {
+      const previous = sysTextByIndex.get(entry.chunkIndex);
+      sysTextByIndex.set(entry.chunkIndex, previous ? `${previous} ${entry.text}` : entry.text);
+      if (entry.chunkSpan) {
+        const segments = sysSegmentsByIndex.get(entry.chunkIndex) ?? [];
+        segments.push({ ...entry.chunkSpan, text: entry.text });
+        sysSegmentsByIndex.set(entry.chunkIndex, segments);
+      }
+    } else if (entry.source === "mic") {
+      const micEntries = micEntriesByIndex.get(entry.chunkIndex) ?? [];
+      micEntries.push(entry);
+      micEntriesByIndex.set(entry.chunkIndex, micEntries);
+    }
   }
 
-  const candidates = entries.filter((e) => {
-    if (e.source !== "mic" || !e.text) return false;
-    if (echoCandidateIndices && !echoCandidateIndices.has(e.chunkIndex)) return false;
-    return existsSync(join(session.sessionDir, `mic-${String(e.chunkIndex).padStart(3, "0")}.wav`));
-  });
-  if (candidates.length === 0) return none;
-
-  const registry: SpeakerRegistry = config.speakerRegistryEnabled
-    ? loadRegistry(config.speakerRegistryPath)
-    : EMPTY_REGISTRY;
-
-  // chunkIndex -> canonical "Speaker N" for every remote match (both actions).
-  const attributed = new Map<number, string>();
+  const registry = config.speakerRegistryEnabled ? loadRegistry(config.speakerRegistryPath) : EMPTY_REGISTRY;
+  const attributed = new Map<TranscriptEntry, string>();
   const decisions: Array<Record<string, unknown>> = [];
   let embedFailed = 0;
 
-  for (const entry of candidates) {
-    const wavPath = join(session.sessionDir, `mic-${String(entry.chunkIndex).padStart(3, "0")}.wav`);
-    let embedding: number[] = [];
+  for (const entry of entries) {
+    if (entry.source !== "mic" || !entry.text) continue;
+    const { chunkIndex, chunkSpan } = entry;
+    if (echoCandidateIndices && !echoCandidateIndices.has(chunkIndex)) continue;
+    const wavPath = join(session.sessionDir, `mic-${String(chunkIndex).padStart(3, "0")}.wav`);
+    if (!existsSync(wavPath)) continue;
+    let embedding: number[];
     try {
-      embedding = await runEmbedder(config, wavPath);
+      embedding = await embedMicEntry(config, wavPath, chunkSpan);
     } catch {
       embedFailed += 1;
       continue;
@@ -202,14 +220,15 @@ export async function runMicEchoAttributionStep(
       config.micEchoMatchThreshold,
     );
     decisions.push({
-      chunkIndex: entry.chunkIndex,
+      chunkIndex,
+      ...(chunkSpan ? { chunkSpan } : {}),
       kind: decision.kind,
       label: decision.label ?? null,
       score: decision.score,
       runnerUp: decision.runnerUp,
     });
     if (decision.kind === "remote" && decision.label) {
-      attributed.set(entry.chunkIndex, decision.label);
+      attributed.set(entry, decision.label);
     }
   }
 
@@ -224,42 +243,31 @@ export async function runMicEchoAttributionStep(
   }
   if (attributed.size === 0) return none;
 
-  const relabels = new Map<number, string>();
-  const drops = new Set<number>();
-  for (const [chunkIndex, label] of attributed) {
-    const entry = candidates.find((e) => e.chunkIndex === chunkIndex);
-    if (entry && hasSysCounterpart(entry.text, chunkIndex, sysTextByIndex, config.micEchoCoverageThreshold)) {
-      drops.add(chunkIndex);
-    } else {
-      relabels.set(chunkIndex, label);
+  const drops = new Set<TranscriptEntry>();
+  for (const entry of attributed.keys()) {
+    const covered = entry.chunkSpan
+      ? hasTimedSysCounterpart({ ...entry.chunkSpan, text: entry.text }, sysSegmentsByIndex.get(entry.chunkIndex) ?? [])
+      : hasSysCounterpart(entry.text, entry.chunkIndex, sysTextByIndex, config.micEchoCoverageThreshold);
+    if (covered) drops.add(entry);
+  }
+
+  for (const [index, micEntries] of micEntriesByIndex) {
+    if (micEntries.every((entry) => drops.has(entry))) {
+      droppedEchoKeys.add(`mic-${String(index).padStart(3, "0")}`);
     }
   }
 
-  const outEntries = entries
-    .filter((e) => !(e.source === "mic" && drops.has(e.chunkIndex)))
-    .map((e) => {
-      if (e.source !== "mic") return e;
-      const label = relabels.get(e.chunkIndex);
-      return label ? { ...e, speaker: labelOverrides.get(label) ?? label } : e;
-    });
+  const outEntries = entries.filter((entry) => !drops.has(entry)).map((entry) => {
+    const label = attributed.get(entry);
+    return label ? { ...entry, speaker: labelOverrides.get(label) ?? label } : entry;
+  });
+  const relabeled = attributed.size - drops.size;
 
   let micSegments: DiarSegment[] = [];
   try {
     const { offsets } = await concatMicChunks(session.sessionDir);
     try {
-      // Chunks the final pass transcribed but the live queue never recorded
-      // (default quit path drains via pipeline.close()) have no entries.jsonl
-      // RMS record — the transcript text proves they were audible, so count
-      // them as "Me" time instead of silence.
-      const textIndices = new Set(
-        entries.filter((e) => e.source === "mic" && e.text).map((e) => e.chunkIndex),
-      );
-      const droppedEchoIndices = new Set(
-        [...droppedEchoKeys]
-          .filter((k) => k.startsWith("mic-"))
-          .map((k) => parseInt(k.slice(4), 10)),
-      );
-      micSegments = buildMicSegments(offsets, attributed, drops, storedRmsMap, textIndices, config.micRmsThresholdDb, droppedEchoIndices);
+      micSegments = buildMicSegments(offsets, attributed, drops, storedRmsMap, micEntriesByIndex, config.micRmsThresholdDb, droppedEchoKeys);
     } finally {
       await cleanupMicConcat(session.sessionDir);
     }
@@ -274,8 +282,8 @@ export async function runMicEchoAttributionStep(
   speakersRecord.entryAssignments = [
     ...existingAssignments.filter((a) => a.source !== "mic"),
     ...outEntries
-      .filter((e) => e.source === "mic" && e.speaker)
-      .map((e) => ({ source: e.source, chunkIndex: e.chunkIndex, speaker: e.speaker! })),
+      .filter((e) => e.source === "mic")
+      .map((e) => ({ source: e.source, chunkIndex: e.chunkIndex, speaker: e.speaker ?? null })),
   ];
   const recordedSegments = speakersRecord.segments as DiarSegment[] | undefined;
   if (Array.isArray(recordedSegments) && micSegments.length > 0) {
@@ -284,49 +292,48 @@ export async function runMicEchoAttributionStep(
   speakersRecord.micEchoAttribution = {
     threshold: config.micEchoMatchThreshold,
     attributed: attributed.size,
-    relabeled: relabels.size,
+    relabeled,
     dropped: drops.size,
     decisions,
   };
 
-  log(`Mic echo attribution: ${attributed.size} mic chunk(s) voice-matched a remote speaker (${relabels.size} relabeled, ${drops.size} dropped as echo-covered)`);
+  log(`Mic echo attribution: ${attributed.size} mic utterance(s) voice-matched a remote speaker (${relabeled} relabeled, ${drops.size} dropped as echo-covered)`);
 
   const attributedKeys = new Set(
-    [...attributed.keys()].map((index) => `mic-${String(index).padStart(3, "0")}`),
+    [...attributed.keys()].map(({ chunkIndex }) => `mic-${String(chunkIndex).padStart(3, "0")}`),
   );
 
-  return { entries: outEntries, micSegments, relabeled: relabels.size, dropped: drops.size, attributedKeys };
+  return { entries: outEntries, micSegments, relabeled, dropped: drops.size, attributedKeys };
 }
 
 function buildMicSegments(
   offsets: Map<number, ChunkOffset>,
-  attributed: Map<number, string>,
-  // Chunks dropped as echo-covered: the sys timeline already accounts for this
-  // speech under the same canonical "Speaker N", so emitting a mic-timeline
-  // span for it too lets computeTalkTime double-count the same audio (B5).
-  drops: Set<number>,
+  attributed: Map<TranscriptEntry, string>,
+  drops: Set<TranscriptEntry>,
   storedRmsMap: Map<string, number>,
-  micTextIndices: Set<number>,
+  micEntriesByIndex: Map<number, TranscriptEntry[]>,
   micRmsThresholdDb: number,
-  // Chunks the final pass (P1/P2) already dropped as echo, independent of
-  // this step's own `drops` — same rationale as `drops` above: the sys
-  // timeline already accounts for (or the chunk was outright discarded as)
-  // this audio, so a "Me" span here would count it a second time (N1).
-  droppedEchoIndices: Set<number> = new Set(),
+  droppedEchoKeys: Set<string>,
 ): DiarSegment[] {
   const segments: DiarSegment[] = [];
   for (const [index, range] of offsets) {
-    if (drops.has(index)) continue;
-    if (droppedEchoIndices.has(index)) continue;
-    const label = attributed.get(index);
-    if (!label) {
-      const rmsDb = storedRmsMap.get(`mic-${String(index).padStart(3, "0")}`);
-      // No stored record → let the transcript text decide (final-pass-only
-      // chunks have no entries.jsonl record but were still audible).
-      const audible = rmsDb !== undefined ? rmsDb >= micRmsThresholdDb : micTextIndices.has(index);
-      if (!audible) continue;
+    const key = `mic-${String(index).padStart(3, "0")}`;
+    if (droppedEchoKeys.has(key)) continue;
+
+    const entries = micEntriesByIndex.get(index) ?? [];
+    if (entries.length > 0) {
+      for (const entry of entries) {
+        if (drops.has(entry)) continue;
+        const start = entry.chunkSpan ? range.start + entry.chunkSpan.fromMs / 1000 : range.start;
+        const end = entry.chunkSpan ? Math.min(range.end, range.start + entry.chunkSpan.toMs / 1000) : range.end;
+        const label = attributed.get(entry);
+        const rmsDb = storedRmsMap.get(key);
+        if (!entry.chunkSpan && !label && rmsDb !== undefined && rmsDb < micRmsThresholdDb) continue;
+        if (start < end) segments.push({ start, end, speaker: label ?? "Me" });
+      }
+    } else if ((storedRmsMap.get(key) ?? -Infinity) >= micRmsThresholdDb) {
+      segments.push({ ...range, speaker: "Me" });
     }
-    segments.push({ start: range.start, end: range.end, speaker: label ?? "Me" });
   }
   return segments;
 }

@@ -176,6 +176,31 @@ describe("isBelowSpeechThreshold", () => {
   });
 });
 
+describe("short activity in a quiet chunk", () => {
+  const config = { micRmsThresholdDb: -60, sysRmsThresholdDb: -65 };
+
+  it("keeps a quiet 160 ms burst even when the whole 30 s RMS is below threshold", () => {
+    const pattern = new Array<number>(1500).fill(0);
+    pattern.fill(1, 600, 608);
+    const samples = readPcmSamples(makeBurstWav(pattern, 20, 16000, 440, 0.003));
+    const metrics = { rmsDb: computeRmsDb(samples), peakDb: computePeakDb(samples) };
+    assert.ok(metrics.rmsDb < config.micRmsThresholdDb);
+    assert.equal(isBelowSpeechThreshold("mic", metrics, config, samples), false);
+  });
+
+  it("keeps the gate closed for isolated clicks and below-threshold steady noise", () => {
+    const clicks = new Int16Array(480000);
+    clicks[640] = 9000;
+    clicks[1920] = -9000;
+    const noise = new Int16Array(480000).map((_, index) => index % 2 === 0 ? -12 : 12);
+    for (const samples of [clicks, noise]) {
+      const metrics = { rmsDb: computeRmsDb(samples), peakDb: computePeakDb(samples) };
+      assert.ok(metrics.rmsDb < config.micRmsThresholdDb);
+      assert.equal(isBelowSpeechThreshold("mic", metrics, config, samples), true);
+    }
+  });
+});
+
 describe("makeSilentWav / makeSineWav", () => {
   it("silent WAV produces digital silence metrics", () => {
     const wav = makeSilentWav(240000);

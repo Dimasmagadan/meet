@@ -206,6 +206,7 @@ export interface TranscriptEntry {
   timestamp: string;
   text: string;
   speaker?: string;
+  chunkSpan?: { fromMs: number; toMs: number };
 }
 
 export interface EntryRecord {

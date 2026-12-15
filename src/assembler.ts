@@ -4,14 +4,26 @@ import type { TalkTimeStats } from "./talk-time.js";
 import { formatTalkTimeSection } from "./talk-time.js";
 import { writeAtomic } from "./storage.js";
 
-export function chunkToTimestamp(chunkIndex: number, chunkDurationSeconds: number, startedAt: string): string {
-  const start = new Date(startedAt);
-  const offsetMs = (chunkIndex - 1) * chunkDurationSeconds * 1000;
-  const time = new Date(start.getTime() + offsetMs);
+export function nominalChunkStartMs(chunkIndex: number, chunkDurationSeconds: number, startedAt: string): number {
+  return Date.parse(startedAt) + (chunkIndex - 1) * chunkDurationSeconds * 1000;
+}
+
+export function chunkToTimestamp(chunkIndex: number, chunkDurationSeconds: number, startedAt: string, chunkOffsetMs = 0): string {
+  return formatRecordingTimestamp(nominalChunkStartMs(chunkIndex, chunkDurationSeconds, startedAt) + chunkOffsetMs);
+}
+
+export function formatRecordingTimestamp(unixMs: number): string {
+  const time = new Date(unixMs);
   const h = String(time.getHours()).padStart(2, "0");
   const m = String(time.getMinutes()).padStart(2, "0");
   const s = String(time.getSeconds()).padStart(2, "0");
   return `${h}:${m}:${s}`;
+}
+
+export function compareRecordedEntries(a: TranscriptEntry, b: TranscriptEntry): number {
+  return a.chunkIndex - b.chunkIndex ||
+    (a.chunkSpan?.fromMs ?? 0) - (b.chunkSpan?.fromMs ?? 0) ||
+    Number(b.source === "mic") - Number(a.source === "mic");
 }
 
 export function entriesFromSession(
@@ -101,9 +113,9 @@ export function timestampToChunkIndex(timestamp: string, chunkDurationSeconds: n
     const crossesMidnight = startSec >= 20 * 3600 && entrySec <= 6 * 3600;
     if (!crossesMidnight) return 1;
     const offsetSec = entrySec + 24 * 3600 - startSec;
-    return Math.round(offsetSec / chunkDurationSeconds) + 1;
+    return Math.floor(offsetSec / chunkDurationSeconds) + 1;
   }
-  return Math.round(diff / chunkDurationSeconds) + 1;
+  return Math.floor(diff / chunkDurationSeconds) + 1;
 }
 
 export function parseTranscriptEntries(content: string, session?: { chunkDurationSeconds: number; startedAt: string }): TranscriptEntry[] {
@@ -128,7 +140,9 @@ export function transcriptEntriesToMap(entries: TranscriptEntry[]): Map<string, 
   const map = new Map<string, string>();
   for (const e of entries) {
     const key = `${e.source}-${String(e.chunkIndex).padStart(3, "0")}`;
-    if (e.text) map.set(key, e.text);
+    if (!e.text) continue;
+    const previous = map.get(key);
+    map.set(key, previous ? `${previous} ${e.text}` : e.text);
   }
   return map;
 }

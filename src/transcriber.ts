@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import type { Config, TranscribeOptions } from "./types.js";
-import { readPcmSamples, computeRmsDb, computePeakDb, type AudioMetrics } from "./audio-metrics.js";
+import { readPcmSamples, computeRmsDb, computePeakDb, passesSilenceGate, type AudioMetrics } from "./audio-metrics.js";
 import { getPhrasebook } from "./phrasebook.js";
 import { getVocabulary } from "./vocabulary.js";
 import { resolveWhisperBin, resolveModelPath } from "./storage.js";
 import { applyQoS } from "./process-priority.js";
+import { parseWhisperJson, type WhisperSegment } from "./whisper-segments.js";
 import { MIC_OR_SYS_CHUNK_RE } from "./regex-utils.js";
 
 export interface TranscribeResult {
@@ -13,6 +14,8 @@ export interface TranscribeResult {
   source: "mic" | "sys";
   text: string;
   metrics?: AudioMetrics;
+  decoderEmpty?: boolean;
+  segments?: WhisperSegment[];
 }
 
 // Stock-phrase patterns are anchored to their hallucination usage — whole
@@ -238,11 +241,8 @@ export async function transcribeChunk(
   const rawPeakDb = computePeakDb(rawSamples);
   const metrics: AudioMetrics = { rmsDb: rawRmsDb, peakDb: rawPeakDb };
 
-  if (config.silenceGate) {
-    const threshold = source === "mic" ? config.micRmsThresholdDb : config.sysRmsThresholdDb;
-    if (rawRmsDb < threshold) {
-      return { chunkIndex, source, text: "", metrics };
-    }
+  if (!passesSilenceGate(rawRmsDb, source, config, rawSamples)) {
+    return { chunkIndex, source, text: "", metrics };
   }
 
   let transcribeBuffer: Buffer = wavBuffer;
@@ -269,9 +269,8 @@ export async function transcribeChunk(
   }
 
   const baseName = transcribePath.replace(/\.wav$/, "");
-  const outFile = baseName + ".txt";
-
   const isFinal = options?.pass === "final";
+  const outFile = baseName + (isFinal ? ".json" : ".txt");
 
   const bin = resolveWhisperBin(config);
 
@@ -279,7 +278,7 @@ export async function transcribeChunk(
     modelPath,
     inputPath: transcribePath,
     outputBase: baseName,
-    format: "txt",
+    format: isFinal ? "json" : "txt",
     pass: options?.pass ?? "live",
     noTimestamps: !isFinal,
     attendees: options?.attendees,
@@ -315,12 +314,30 @@ export async function transcribeChunk(
         return;
       }
       await unlink(outFile).catch(() => {});
-      let text = cleanText(raw);
-      if (text) {
-        const pb = getPhrasebook(config);
-        text = pb.apply(text);
+      const phrasebook = getPhrasebook(config);
+      const clean = (value: string): string => {
+        const text = cleanText(value);
+        return text ? phrasebook.apply(text) : "";
+      };
+      if (!isFinal) {
+        resolve({ chunkIndex, source, text: clean(raw), metrics });
+        return;
       }
-      resolve({ chunkIndex, source, text, metrics });
+
+      try {
+        const data = JSON.parse(raw);
+        if (!Array.isArray(data?.transcription)) throw new Error("missing transcription array");
+        const decoded = parseWhisperJson(data);
+        const segments = decoded.map((segment) => ({ ...segment, text: clean(segment.text) }))
+          .filter((segment) => segment.text);
+        resolve({
+          chunkIndex, source, metrics, segments,
+          text: segments.map((segment) => segment.text).join(" "),
+          decoderEmpty: decoded.length === 0,
+        });
+      } catch (parseError) {
+        reject(new Error(`Invalid whisper-cli JSON for ${wavPath}: ${parseError instanceof Error ? parseError.message : String(parseError)}`));
+      }
     });
   });
 }

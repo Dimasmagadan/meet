@@ -1,5 +1,37 @@
 import { readFile } from "node:fs/promises";
 
+import type { Config } from "./types.js";
+
+type RmsThresholds = Pick<Config, "micRmsThresholdDb" | "sysRmsThresholdDb">;
+
+function hasRmsActivity(rmsDb: number, threshold: number, samples?: Int16Array): boolean {
+  if (rmsDb >= threshold) return true;
+  if (!samples || rmsDb === -Infinity) return false;
+
+  const frameSamples = frameSizeForRate(16000, 20);
+  const minimumFrameEnergy = frameSamples * (32768 * 10 ** (threshold / 20)) ** 2;
+  let consecutiveFrames = 0;
+  for (let offset = 0; offset + frameSamples <= samples.length; offset += frameSamples) {
+    let energy = 0;
+    for (let index = offset; index < offset + frameSamples; index++) {
+      energy += samples[index] ** 2;
+    }
+    consecutiveFrames = energy > 0 && energy >= minimumFrameEnergy ? consecutiveFrames + 1 : 0;
+    if (consecutiveFrames === 5) return true;
+  }
+  return false;
+}
+
+export function passesSilenceGate(
+  rmsDb: number,
+  source: "mic" | "sys" | "file",
+  config: RmsThresholds & Pick<Config, "silenceGate">,
+  samples?: Int16Array,
+): boolean {
+  const threshold = source === "mic" ? config.micRmsThresholdDb : config.sysRmsThresholdDb;
+  return !config.silenceGate || hasRmsActivity(rmsDb, threshold, samples);
+}
+
 export interface AudioMetrics {
   rmsDb: number;
   peakDb: number;
@@ -57,11 +89,12 @@ export function isDigitalSilence(metrics: AudioMetrics): boolean {
 export function isBelowSpeechThreshold(
   source: "mic" | "sys",
   metrics: AudioMetrics,
-  config: { micRmsThresholdDb: number; sysRmsThresholdDb: number }
+  config: RmsThresholds,
+  samples?: Int16Array,
 ): boolean {
   if (isDigitalSilence(metrics)) return true;
   const threshold = source === "mic" ? config.micRmsThresholdDb : config.sysRmsThresholdDb;
-  return metrics.rmsDb < threshold;
+  return !hasRmsActivity(metrics.rmsDb, threshold, samples);
 }
 
 // P2-2 (SPEC_SAFETY_NET_2026-10-31 §4.2): a read failure is a discriminated

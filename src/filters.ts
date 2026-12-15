@@ -1,3 +1,5 @@
+import type { WhisperSegment } from "./whisper-segments.js";
+
 export interface FinalChunkResult {
   source: "mic" | "sys";
   index: number;
@@ -5,6 +7,8 @@ export interface FinalChunkResult {
   text: string;
   rmsDb: number;
   peakDb: number;
+  audible?: boolean;
+  segments?: WhisperSegment[];
   // P2: echoFraction at the best-correlated lag against the sys neighbourhood,
   // set only when the correlation already cleared micEchoCorrelationThreshold
   // (final-pass.ts). Undefined means "not computed / not correlated enough".
@@ -81,7 +85,23 @@ function isAcknowledgement(text: string): boolean {
   return tokens.every((t) => ACKNOWLEDGEMENTS.has(t));
 }
 
+export function hasTimedSysCounterpart(mic: WhisperSegment, sysSegments: WhisperSegment[]): boolean {
+  const micTokens = tokenize(mic.text);
+  if (micTokens.length === 0) return false;
+
+  const nearby = sysSegments.filter((sys) => {
+    const overlap = Math.min(mic.toMs, sys.toMs) - Math.max(mic.fromMs, sys.fromMs);
+    return overlap > 0 && overlap >= (sys.toMs - sys.fromMs) / 2;
+  }).sort((a, b) => a.fromMs - b.fromMs);
+
+  const micText = micTokens.join(" ");
+  // A substring can omit a negation or qualifier from the system utterance.
+  return nearby.some((sys) => tokenize(sys.text).join(" ") === micText) ||
+    (micTokens.length >= 3 && nearby.flatMap((sys) => tokenize(sys.text)).join(" ") === micText);
+}
+
 export interface FilterConfig {
+  silenceGate?: boolean;
   micRmsThresholdDb: number;
   // P1: mic tokens covered by the sys {N-1,N,N+1} neighbourhood at or above
   // this fraction are dropped as echo (asymmetric coverage, not Jaccard).
@@ -136,8 +156,18 @@ export function filterEntries(
       // net (finalize.ts) compares the final-pass entry count against base
       // entries excluding recorded drops, so an unrecorded drop here makes it
       // see a shrunk final pass and restore this silent chunk.
-      if (mic.rmsDb < config.micRmsThresholdDb) {
+      const audible = mic.audible ?? (config.silenceGate === false || mic.rmsDb >= config.micRmsThresholdDb);
+      if (!audible) {
         droppedEcho?.push(mic);
+      } else if (mic.segments) {
+        const segments = mic.segments.filter((segment) => (
+          tokenize(segment.text).length < 3 || !hasTimedSysCounterpart(segment, sys?.segments ?? [])
+        ));
+        if (segments.length > 0) {
+          kept.push({ ...mic, text: segments.map((segment) => segment.text).join(" "), segments });
+        } else {
+          droppedEcho?.push(mic);
+        }
       } else {
         // P2-3 (SPEC_SAFETY_NET_2026-10-31 §4.3): the audio-only echo score is
         // envelope correlation against sys AUDIO — whisper transcribing that sys

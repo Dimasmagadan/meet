@@ -12,7 +12,16 @@ struct WAVWriter {
 
     private var currentFileHandle: FileHandle?
     private var currentTmpPath: URL?
+    private struct CaptureAnchor: Encodable {
+        let sampleOffset: Int
+        let unixMs: Int64
+    }
+
     private var currentDataSize: Int = 0
+    private var anchors: [CaptureAnchor] = []
+    private var carriedStart: Date?
+    private var lastBufferEnd: Date?
+    private var needsAnchor = false
     private let maxChunkSamples: Int
     // Carries the overshoot past maxChunkSamples from one chunk into the next,
     // so mic/sys chunks land on exact wall-clock boundaries instead of each
@@ -25,6 +34,12 @@ struct WAVWriter {
         self.outputDir = outputDir
         self.prefix = prefix
         self.maxChunkSamples = sampleRate * channels * chunkDurationSeconds
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: outputDir.path)) ?? []
+        let indices = files.compactMap { file -> Int? in
+            guard file.hasPrefix(prefix + "-"), file.hasSuffix(".wav") else { return nil }
+            return Int(file.dropFirst(prefix.count + 1).dropLast(4))
+        }
+        self.chunkIndex = (indices.max() ?? 0) + 1
     }
 
     var isChunkOpen: Bool { state == .writing && currentFileHandle != nil }
@@ -47,6 +62,7 @@ struct WAVWriter {
             currentTmpPath = tmpPath
             currentFileHandle = handle
             currentDataSize = 0
+            anchors = []
             state = .writing
         } catch {
             abortCurrentChunk(preserveTemporary: false)
@@ -56,6 +72,10 @@ struct WAVWriter {
         if !carry.isEmpty {
             let toFlush = carry
             carry = []
+            if let carriedStart {
+                addAnchor(carriedStart)
+            }
+            carriedStart = nil
             try appendSamples(toFlush)
         }
     }
@@ -72,9 +92,30 @@ struct WAVWriter {
         currentDataSize += data.count
     }
 
-    mutating func appendSamplesIfNeeded(_ samples: [Int16]) throws -> Bool {
+    private mutating func addAnchor(_ start: Date) {
+        anchors.append(CaptureAnchor(
+            sampleOffset: currentDataSize / 2,
+            unixMs: Int64((start.timeIntervalSince1970 * 1000).rounded())
+        ))
+    }
+
+    mutating func markDiscontinuity() {
+        needsAnchor = true
+    }
+
+    mutating func appendSamplesIfNeeded(_ samples: [Int16], capturedAt start: Date? = nil) throws -> Bool {
         guard state == .writing else { throw WriterError.noOpenChunk }
         guard currentDataSize / 2 < maxChunkSamples else { return false }
+
+        guard !samples.isEmpty else { return false }
+        if let start {
+            let gap = lastBufferEnd.map { start.timeIntervalSince($0) } ?? 0
+            if anchors.isEmpty || needsAnchor || gap > 0.5 {
+                addAnchor(start)
+            }
+            lastBufferEnd = start.addingTimeInterval(Double(samples.count) / Double(sampleRate))
+            needsAnchor = false
+        }
 
         let remaining = maxChunkSamples - currentDataSize / 2
         if samples.count > remaining {
@@ -84,6 +125,10 @@ struct WAVWriter {
             let tail = Array(samples[remaining...])
             try appendSamples(head)
             carry = tail
+            carriedStart = anchors.last.map { anchor in
+                Date(timeIntervalSince1970: Double(anchor.unixMs) / 1000)
+                    .addingTimeInterval(Double(maxChunkSamples - anchor.sampleOffset) / Double(sampleRate))
+            }
             return true
         }
 
@@ -108,6 +153,19 @@ struct WAVWriter {
             try handle.write(contentsOf: header)
             try handle.close()
             currentFileHandle = nil
+            // Publish metadata before the WAV rename so a watcher can read
+            // both together. Audio is still usable if metadata cannot be saved.
+            let timingPath = finalPath.appendingPathExtension("timing.json")
+            if !anchors.isEmpty {
+                do {
+                    try JSONEncoder().encode(anchors).write(to: timingPath, options: .atomic)
+                } catch {
+                    try? FileManager.default.removeItem(at: timingPath)
+                    logJSON("warning", "chunk_timing_write_failed", ["filename": finalName])
+                }
+            } else {
+                try? FileManager.default.removeItem(at: timingPath)
+            }
             try FileManager.default.moveItem(at: tmpPath, to: finalPath)
             currentTmpPath = nil
             state = .idle
@@ -137,6 +195,10 @@ struct WAVWriter {
         // P3 (§7 row 17): the carry belongs to the aborted chunk — flushing it
         // into the next startChunk would prepend misaligned tail audio.
         carry = []
+        carriedStart = nil
+        lastBufferEnd = nil
+        anchors = []
+        needsAnchor = false
         state = .failed
     }
 
