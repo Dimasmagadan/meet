@@ -9,7 +9,7 @@ import { copyLiveTranscript, runFinalPass } from "./final-pass.js";
 import { entriesFromSession, compareRecordedEntries, rewriteMarkdown, parseTranscriptEntries, transcriptEntriesToMap } from "./assembler.js";
 import { acquireFinalizerLock, releaseFinalizerLock, isActiveRecording, acquireGlobalFinalPassLock, releaseGlobalFinalPassLock, readGlobalFinalPassLock, acquireRegistryLock, releaseRegistryLock } from "./locks.js";
 import { analyzeWavFileWithSamples, passesSilenceGate } from "./audio-metrics.js";
-import { applyCaptureTiming, readCaptureTiming } from "./capture-timing.js";
+import { applyCaptureTiming, readCaptureTiming, type CaptureTiming } from "./capture-timing.js";
 import { readEntryRecords } from "./entries-store.js";
 import { concatSysChunks, concatMicChunks, runDiarizer, assignSpeakers, assignLabeledSpeakers, relabelSegments, cleanupSysConcat, cleanupMicConcat, buildSpeakerLabelMap, buildEmbeddingsByLabel, computeChunkOffsets, mergeMicClustersWithSys, type DiarSegment, type ChunkOffset } from "./diarization.js";
 import { runDiarizationAbPass } from "./diarization-ab.js";
@@ -224,37 +224,31 @@ async function readRecoveredSources(outputFile: string): Promise<Map<string, "mi
   }
 }
 
-// Recovery merge: entriesFromSession only covers chunks listed as done in
-// processedChunks, so a crashed/partial run whose transcript.md holds text for
-// chunks session.json never recorded would drop them — and the presence of one
-// valid JSONL record must not suppress recovery of the rest. Folds every
-// markdown-fallback entry whose chunk key is otherwise uncovered back in.
+// entriesFromSession reconstructs one entry per chunk. Keep the original
+// entries when that text came from the recovery snapshot or markdown.
 export function mergeRecoveryEntries(
   sessionEntries: TranscriptEntry[],
   fallbackEntries: TranscriptEntry[],
   baseResults: Map<string, string>,
 ): TranscriptEntry[] {
-  const covered = new Set(sessionEntries.map((e) => `${e.source}-${String(e.chunkIndex).padStart(3, "0")}`));
+  const chunkKey = (entry: TranscriptEntry) => `${entry.source}-${String(entry.chunkIndex).padStart(3, "0")}`;
   const fallbackText = transcriptEntriesToMap(fallbackEntries);
-  for (const fb of fallbackEntries) {
-    const key = `${fb.source}-${String(fb.chunkIndex).padStart(3, "0")}`;
-    if (covered.has(key) || !fb.text) continue;
-    const text = fallbackText.get(key) ?? fb.text;
+  const currentText = transcriptEntriesToMap(sessionEntries);
+  const recover = new Set<string>();
+  for (const [key, text] of fallbackText) {
+    const current = currentText.get(key);
+    if (current !== undefined && current !== text) continue;
+    recover.add(key);
     if (!baseResults.has(key)) baseResults.set(key, text);
-    sessionEntries.push({ ...fb, text });
-    covered.add(key);
   }
-  sessionEntries.sort((a, b) => {
-    if (a.chunkIndex !== b.chunkIndex) return a.chunkIndex - b.chunkIndex;
-    return a.source === "mic" ? -1 : 1;
-  });
-  return sessionEntries;
+  return [
+    ...sessionEntries.filter((entry) => !recover.has(chunkKey(entry))),
+    ...fallbackEntries.filter((entry) => entry.text && recover.has(chunkKey(entry))),
+  ].sort(compareRecordedEntries);
 }
 
-// Merges the three text sources finalization can recover, lowest priority first:
-// entries.jsonl (survives even if this process never touched the chunk) <
-// markdown fallback (only used when entries.jsonl is empty) < in-process live results
-// (this run's own drain, always freshest).
+// Apply recovery precedence: stored JSONL, then the prior transcript, then
+// the live queue drained by this finalization.
 export function buildBaseResults(
   storedRecords: EntryRecord[],
   fallbackEntries: TranscriptEntry[],
@@ -585,6 +579,7 @@ export async function runMicDiarizationStep(
   warn: (msg: string) => void,
   log: (msg: string) => void,
   sensor?: PressureSensor,
+  captureTiming?: CaptureTiming,
 ): Promise<MicDiarizationOutcome> {
   const none: MicDiarizationOutcome = { entries, micDiarSegments: [], labelOverrides: new Map() };
 
@@ -662,6 +657,8 @@ export async function runMicDiarizationStep(
         embeddings: rawEmbeddings,
         micOffsets: offsets,
         sysOffsets,
+        session,
+        captureTiming: captureTiming ?? await readCaptureTiming(session.sessionDir),
         sysSegments,
         sysCentroids,
         selfRawIds,
@@ -932,12 +929,19 @@ export async function finalizeSession(
 
     const captureTiming = await readCaptureTiming(sessionDir);
     const finalEntriesPath = join(sessionDir, "final-entries.json");
+    const droppedEchoKeys = new Set<string>();
     let fallbackEntries: TranscriptEntry[];
     try {
       // A capture-clock timestamp cannot be inverted into a chunk index after
       // a pause. Keep the explicit indices for retries in the session folder.
-      fallbackEntries = JSON.parse(await readFile(finalEntriesPath, "utf-8")) as TranscriptEntry[];
+      const saved = JSON.parse(await readFile(finalEntriesPath, "utf-8"));
+      fallbackEntries = Array.isArray(saved) ? saved : saved?.entries;
       if (!Array.isArray(fallbackEntries)) throw new Error("Invalid final entries");
+      if (Array.isArray(saved.droppedEchoKeys)) {
+        for (const key of saved.droppedEchoKeys) {
+          if (typeof key === "string" && /^mic-\d{3,}$/.test(key)) droppedEchoKeys.add(key);
+        }
+      }
     } catch {
       const existing = await readFile(session.outputFile, "utf-8").catch(() => "");
       fallbackEntries = parseTranscriptEntries(existing, session);
@@ -948,6 +952,8 @@ export async function finalizeSession(
     // Base results merge entries.jsonl (survives even chunks this process never
     // touched), the transcript.md fallback, and this run's own live drain.
     const baseResults = buildBaseResults(storedRecords, fallbackEntries, liveResults);
+    // The live store can still contain text a prior finalization removed as echo.
+    for (const key of droppedEchoKeys) baseResults.delete(key);
     // P3 (§7 row 6): JSONL records whose chunk never made it into
     // processedChunks (crash between the entries.jsonl append and the
     // session.json write) must still surface — previously entriesFromSession
@@ -972,15 +978,11 @@ export async function finalizeSession(
 
     let finalPassLocked = false;
     let finalPassWallMs = 0;
-    // Chunk keys the final pass dropped as cross-channel echo (P1/P2,
-    // SPEC_MIC_ECHO_FILTERING_2026-08-05) — excluded below from the
-    // "did the final pass lose entries" safety-net comparison, since
-    // effective echo filtering is supposed to shrink the entry count.
-    let droppedEchoKeys = new Set<string>();
     let echoCorrelatedMicIndices: Set<number> | null = null;
     let finalPassCompletedKeys = new Set<string>();
     let finalPassFailedKeys = new Set<string>();
     let emptyFallbackKeys = new Set<string>();
+    let finalPassError: string | null = null;
     try {
       if (config.finalRetranscribe) {
         if (!existsSync(finalModelPath)) {
@@ -1002,19 +1004,19 @@ export async function finalizeSession(
             const finalPassResult = await runFinalPass(session, config, (done, total) => {
               progressWriter.update(makeProgress("final", done, total));
               log(`Final pass: ${done}/${total} chunks`);
-            }, sessionEntries, beforeChunk);
+            }, sessionEntries, beforeChunk, undefined, captureTiming);
             entries = finalPassResult.entries;
-            droppedEchoKeys = finalPassResult.droppedEchoKeys;
+            // A new decode may contain speech the prior run missed.
+            for (const entry of entries) droppedEchoKeys.delete(`${entry.source}-${String(entry.chunkIndex).padStart(3, "0")}`);
+            for (const key of finalPassResult.droppedEchoKeys) droppedEchoKeys.add(key);
             echoCorrelatedMicIndices = finalPassResult.echoCorrelatedMicIndices;
             finalPassCompletedKeys = finalPassResult.completedKeys;
             finalPassFailedKeys = finalPassResult.failedKeys;
             emptyFallbackKeys = finalPassResult.emptyFallbackKeys;
-            if (finalPassFailedKeys.size > 0) {
-              warn(`Final pass failed on ${finalPassFailedKeys.size} chunk(s) with no live fallback: ${[...finalPassFailedKeys].sort().join(", ")}`);
-            }
             finalPassWallMs = Date.now() - finalPassStartedAt;
           } catch (err) {
-            warn(`Final pass failed: ${err instanceof Error ? err.message : String(err)}, using live transcript`);
+            finalPassError = err instanceof Error ? err.message : String(err);
+            warn(`Final pass failed: ${finalPassError}, using live transcript`);
             entries = await fallbackAudioEntries();
           }
         }
@@ -1068,7 +1070,7 @@ export async function finalizeSession(
         const { entries: diarizedEntries, segments, speakersRecord, labelOverrides, embeddingsByLabel } = await runDiarizationStep(session, config, entries, warn, log);
         entries = diarizedEntries;
 
-        const micOutcome = await runMicDiarizationStep(session, config, entries, segments, embeddingsByLabel, speakersRecord, warn, log);
+        const micOutcome = await runMicDiarizationStep(session, config, entries, segments, embeddingsByLabel, speakersRecord, warn, log, undefined, captureTiming);
         entries = micOutcome.entries;
 
         // Mic-channel echo attribution: no-headset calls leak the remote party
@@ -1084,7 +1086,7 @@ export async function finalizeSession(
           : await runMicEchoAttributionStep(
             session, config, entries, embeddingsByLabel, labelOverrides,
             echoCorrelatedMicIndices, storedRmsMap, speakersRecord, warn, log,
-            droppedEchoKeys,
+            droppedEchoKeys, captureTiming,
           );
         entries = echoOutcome.entries;
 
@@ -1141,8 +1143,8 @@ export async function finalizeSession(
         });
 
         entries = applyCaptureTiming(entries, session, captureTiming);
-        if (captureTiming.size > 0) {
-          await writeAtomic(finalEntriesPath, JSON.stringify(entries));
+        if (captureTiming.size > 0 || droppedEchoKeys.size > 0 || entries.some((entry) => entry.chunkSpan)) {
+          await writeAtomic(finalEntriesPath, JSON.stringify({ entries, droppedEchoKeys: [...droppedEchoKeys] }));
         }
         await rewriteMarkdown(session.outputFile, session.title, session.startedAt, entries, talkTime);
 
@@ -1222,13 +1224,20 @@ export async function finalizeSession(
     } catch {}
 
     const retainedFallbackKeys = [...emptyFallbackKeys].filter((key) => recoveredKeys.has(key)).sort();
+    const retainedFailureKeys = [...finalPassFailedKeys].filter((key) => recoveredKeys.has(key)).sort();
     const retryReasons: string[] = [];
+    if (finalPassError !== null) {
+      retryReasons.push(`final pass interrupted: ${finalPassError}`);
+    }
     if (unrecoveredKeys.length > 0) {
       const audio = config.silenceGate ? "audible audio" : "audio";
       retryReasons.push(`unrecovered ${audio} in chunks: ${unrecoveredKeys.sort().join(", ")}`);
     }
     if (retainedFallbackKeys.length > 0) {
       retryReasons.push(`empty final transcription, kept live text for chunks: ${retainedFallbackKeys.join(", ")}`);
+    }
+    if (retainedFailureKeys.length > 0) {
+      retryReasons.push(`final transcription failed, kept live text for chunks: ${retainedFailureKeys.join(", ")}`);
     }
 
     const needsRetry = retryReasons.length > 0;
@@ -1243,7 +1252,7 @@ export async function finalizeSession(
       await rm(sessionDir, { recursive: true, force: true }).catch(() => {});
     }
 
-    log(`Done: ${session.outputFile}`);
+    log(needsRetry ? `Retry needed: ${sessionDir}` : `Done: ${session.outputFile}`);
     log(`Transcribed ${entries.length} segments`);
 
     return { session, entries, warnings };

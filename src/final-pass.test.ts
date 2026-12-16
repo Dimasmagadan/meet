@@ -4,6 +4,8 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assignSpeakers, concatSysChunks } from "./diarization.js";
+import { applyCaptureTiming } from "./capture-timing.js";
+import { chunkToTimestamp } from "./assembler.js";
 import { runFinalPass } from "./final-pass.js";
 import { transcribeChunk } from "./transcriber.js";
 import { makeBurstWav, makeSilentWav, makeSineWav } from "./audio-metrics.js";
@@ -152,12 +154,13 @@ test("runFinalPass — failure accounting", async (t) => {
     }
   });
 
-  await t.test("a live-text fallback clears the failure", async () => {
+  await t.test("a live-text fallback preserves text and reports the decoder failure", async () => {
     const { session, config } = setup();
     try {
       const live = [{ source: "mic" as const, chunkIndex: 1, timestamp: "14:30:00", text: "live text" }];
-      const { entries, failedKeys } = await runFinalPass(session, config, undefined, live);
-      assert.strictEqual(failedKeys.size, 0);
+      const { entries, failedKeys, completedKeys } = await runFinalPass(session, config, undefined, live);
+      assert.deepStrictEqual([...failedKeys], ["mic-001"]);
+      assert.equal(completedKeys.has("mic-001"), false);
       assert.strictEqual(entries.length, 1);
       assert.strictEqual(entries[0].text, "live text");
     } finally {
@@ -216,7 +219,7 @@ test("live and final passes transcribe brief quiet activity in a 30-second windo
       "#!/bin/sh",
       'while [ "$#" -gt 0 ]; do',
       '  case "$1" in',
-      '    -oj) json=1 ;;',
+      '    -ojf) json=1 ;;',
       '    -of) if [ "$json" = 1 ]; then',
       `      echo '{"transcription":[{"offsets":{"from":12000,"to":12160},"text":"Да."}]}' > "$2.json"`,
       '    else',
@@ -238,7 +241,7 @@ test("live and final passes transcribe brief quiet activity in a 30-second windo
   }
 });
 
-test("final JSON segments keep their chunk identity and use PCM offsets for speaker labels", async () => {
+test("full Whisper JSON splits a mixed segment into speaker turns on the PCM timeline", async () => {
   const dir = mkdtempSync(join(tmpdir(), "meet-finalpass-segments-"));
   try {
     writeFileSync(join(dir, "sys-001.wav"), makeSilentWav(8000));
@@ -246,8 +249,18 @@ test("final JSON segments keep their chunk identity and use PCM offsets for spea
     const whisperBin = join(dir, "whisper");
     const payload = {
       transcription: [
-        { offsets: { from: 100, to: 900 }, text: "Согласуем?" },
-        { offsets: { from: 1400, to: 1950 }, text: "Нет." },
+        {
+          offsets: { from: 100, to: 1950 },
+          text: " Согласуем? Нет.",
+          tokens: [
+            { text: "[_BEG_]", offsets: { from: 0, to: 0 } },
+            { text: " Согла", offsets: { from: 100, to: 500 } },
+            { text: "суем", offsets: { from: 500, to: 900 } },
+            { text: "?", offsets: { from: 900, to: 1400 } },
+            { text: " Нет", offsets: { from: 1400, to: 1950 } },
+            { text: ".", offsets: { from: 1950, to: 1950 } },
+          ],
+        },
       ],
     };
     const output = "echo '" + JSON.stringify(payload) + "' > \"$2.json\"";
@@ -264,16 +277,17 @@ test("final JSON segments keep their chunk identity and use PCM offsets for spea
       { speaker: "A", start: 0.5, end: 1.5 },
       { speaker: "B", start: 1.5, end: 2.5 },
     ];
-    const labeled = assignSpeakers(entries, speakers, offsets);
+    assert.equal(entries.length, 1);
+    const labeled = applyCaptureTiming(assignSpeakers(entries, speakers, offsets), session, new Map());
     assert.deepStrictEqual(labeled.map(({ chunkIndex, chunkSpan, speaker, text }) => (
       { chunkIndex, chunkSpan, speaker, text }
     )), [
       { chunkIndex: 3, chunkSpan: { fromMs: 100, toMs: 900 }, speaker: "Speaker 1", text: "Согласуем?" },
       { chunkIndex: 3, chunkSpan: { fromMs: 1400, toMs: 1950 }, speaker: "Speaker 2", text: "Нет." },
     ]);
-    assert.notEqual(labeled[0].timestamp, labeled[1].timestamp);
-    const crossing = { ...entries[0], chunkSpan: { fromMs: 500, toMs: 1500 } };
-    assert.equal(assignSpeakers([crossing], speakers, offsets)[0].speaker, "Unknown");
+    assert.equal(labeled[1].timestamp, chunkToTimestamp(3, 30, session.startedAt, 1400));
+    const untimed = { ...entries[0], words: undefined };
+    assert.deepStrictEqual(assignSpeakers([untimed], speakers, offsets), [{ ...untimed, speaker: "Unknown" }]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

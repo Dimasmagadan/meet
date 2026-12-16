@@ -95,8 +95,8 @@ export function createProgram(): Command {
 
   program
     .command("finalize")
-    .description("Finalize a stopped recording session with capture timestamps and echo filtering")
-    .argument("<sessionDir>", "Stopped session or preserved session to retry")
+    .description("Finalize a stopped recording or retry an interrupted final pass")
+    .argument("<sessionDir>", "Stopped recording or preserved session with audio to retry")
     .option("--background", "Run finalization in background")
     .action(async (sessionDir: string, opts: { background?: boolean }) => {
       if (opts.background) {
@@ -605,6 +605,10 @@ async function runSetup(opts: { enhanced: boolean } = { enhanced: false }) {
     const finalModelPath = resolveModelPath(config, "final");
     if (existsSync(finalModelPath)) {
       console.log(chalk.green("  final model: ") + finalModelPath);
+      console.log(chalk.gray("    Timed echo filtering compares microphone and system speech on the capture clock."));
+      if (config.diarizationEnabled) {
+        console.log(chalk.gray("    Diarization uses word timing when available to split speaker changes."));
+      }
     } else {
       console.log(chalk.yellow("  final model: NOT FOUND (final retranscription disabled)"));
       console.log(chalk.gray("    Download: curl -L -o ~/.meet/models/ggml-medium.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin"));
@@ -740,15 +744,15 @@ async function runDoctor(mode: "mic" | "full") {
     const registry = loadRegistry(config.speakerRegistryPath);
     const active = registry.speakers.filter((s) => !s.quarantined).length;
     const live = config.liveSpeakerLabels
-      ? `live labels on (threshold ${config.liveSpeakerMatchThreshold})`
+      ? `live labels on (registry identification threshold ${config.liveSpeakerMatchThreshold})`
       : "live labels off";
     const selfPrint = registry.speakers.some((s) => s.isSelf && !s.quarantined)
       ? "self print enrolled"
       : "no self print (run `meet speakers enroll-self` to split \"Me\" from bleed on mic-channel meetings)";
     const micDiar = config.micDiarizationEnabled
-      ? "mic diarization on"
+      ? "mic diarization on (voiceprint and capture-time matching)"
       : "mic diarization off (micDiarizationEnabled: true splits a mic-only dialogue into Me/Speaker N)";
-    console.log(chalk.green(`speaker registry: enabled (${active} active, ${registry.speakers.length} total) @ ${expandPath(config.speakerRegistryPath)}, match threshold ${config.speakerMatchThreshold}, ${live}, ${selfPrint}, ${micDiar}`));
+    console.log(chalk.green(`speaker registry: enabled (${active} active, ${registry.speakers.length} total) @ ${expandPath(config.speakerRegistryPath)}, final match threshold ${config.speakerMatchThreshold}, ${live}, ${selfPrint}, ${micDiar}`));
   } else {
     console.log(chalk.yellow("speaker registry: disabled (set speakerRegistryEnabled: true in ~/.meet/config.json) — also gates live speaker labels"));
   }
@@ -848,16 +852,17 @@ async function runForegroundFinalize(sessionDir: string) {
       pauseForActiveRecording: true,
       onProgress: (msg) => {
         process.stdout.write(`\r${chalk.gray(msg)}  `);
-        if (msg.startsWith("Done:") || msg.startsWith("Transcribed")) {
+        if (msg.startsWith("Done:") || msg.startsWith("Retry needed:") || msg.startsWith("Transcribed")) {
           process.stdout.write("\n");
         }
       },
     });
     for (const w of result.warnings) console.log(chalk.yellow(w));
+    if (result.session.status === "error") process.exitCode = 1;
   } catch (err) {
     console.log(chalk.red(`Finalization failed: ${err instanceof Error ? err.message : String(err)}`));
     console.log(chalk.yellow(`Recoverable session: ${sessionDir}`));
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 

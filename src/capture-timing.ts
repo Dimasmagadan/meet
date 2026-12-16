@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { MIC_OR_SYS_CHUNK_RE } from "./regex-utils.js";
 import { formatRecordingTimestamp, nominalChunkStartMs } from "./assembler.js";
 import type { Session, TranscriptEntry } from "./types.js";
+import type { WhisperSegment } from "./whisper-segments.js";
 
 interface CaptureAnchor {
   sampleOffset: number;
@@ -10,6 +11,7 @@ interface CaptureAnchor {
 }
 
 const SAMPLES_PER_MS = 16;
+export type CaptureTiming = ReadonlyMap<string, CaptureAnchor[]>;
 
 export async function readCaptureTiming(sessionDir: string): Promise<Map<string, CaptureAnchor[]>> {
   const timing = new Map<string, CaptureAnchor[]>();
@@ -38,9 +40,9 @@ export async function readCaptureTiming(sessionDir: string): Promise<Map<string,
 export function applyCaptureTiming(
   entries: TranscriptEntry[],
   session: Pick<Session, "startedAt" | "chunkDurationSeconds">,
-  timing: ReadonlyMap<string, CaptureAnchor[]>,
+  timing: CaptureTiming,
 ): TranscriptEntry[] {
-  if (timing.size === 0) return entries;
+  if (timing.size === 0 && !entries.some((entry) => entry.chunkSpan)) return entries;
 
   const timed = entries.map((entry) => {
     const wav = `${entry.source}-${String(entry.chunkIndex).padStart(3, "0")}.wav`;
@@ -55,10 +57,49 @@ export function applyCaptureTiming(
       ? anchor.unixMs + offsetMs - anchor.sampleOffset / SAMPLES_PER_MS
       : nominalChunkStartMs(entry.chunkIndex, session.chunkDurationSeconds, session.startedAt) + offsetMs;
     return {
-      entry: anchor ? { ...entry, timestamp: formatRecordingTimestamp(timeMs) } : entry,
+      entry: anchor || entry.chunkSpan ? { ...entry, timestamp: formatRecordingTimestamp(timeMs) } : entry,
       timeMs,
     };
   });
   return timed.sort((a, b) => a.timeMs - b.timeMs || Number(b.entry.source === "mic") - Number(a.entry.source === "mic"))
     .map(({ entry }) => entry);
+}
+
+export function projectSpeechToCaptureTime(
+  session: Pick<Session, "startedAt" | "chunkDurationSeconds">,
+  timing: CaptureTiming,
+  source: "mic" | "sys",
+  chunkIndex: number,
+  speech: WhisperSegment,
+): WhisperSegment | undefined {
+  const [first, second] = captureTimeSlices(session, timing, source, chunkIndex, speech.fromMs, speech.toMs);
+  // Echo matching requires a continuous interval. Diarization can compare each slice separately.
+  if (!first || second) return;
+  return { ...speech, fromMs: first.startMs, toMs: first.startMs + speech.toMs - speech.fromMs };
+}
+
+export function captureTimeSlices(
+  session: Pick<Session, "startedAt" | "chunkDurationSeconds">,
+  timing: CaptureTiming,
+  source: "mic" | "sys",
+  chunkIndex: number,
+  fromMs: number,
+  toMs: number,
+): Array<{ fromMs: number; toMs: number; startMs: number }> {
+  const wav = `${source}-${String(chunkIndex).padStart(3, "0")}.wav`;
+  const anchors = timing.get(wav);
+  if (fromMs >= toMs || (!anchors && timing.size > 0)) return [];
+  if (!anchors) {
+    const nominal = nominalChunkStartMs(chunkIndex, session.chunkDurationSeconds, session.startedAt);
+    return [{ fromMs, toMs, startMs: nominal + fromMs }];
+  }
+  const slices = [];
+  for (const [index, anchor] of anchors.entries()) {
+    const offset = anchor.sampleOffset / SAMPLES_PER_MS;
+    const next = anchors[index + 1];
+    const start = Math.max(fromMs, offset);
+    const end = next ? Math.min(toMs, next.sampleOffset / SAMPLES_PER_MS) : toMs;
+    if (start < end) slices.push({ fromMs: start, toMs: end, startMs: anchor.unixMs + start - offset });
+  }
+  return slices;
 }

@@ -20,7 +20,6 @@ import {
   l2Normalize,
   isValidEmbedding,
   EMA_ALPHA,
-  CENTROID_ATTACH_PORCH,
   type SpeakerRegistry,
   type RegistrySpeaker,
 } from "./speaker-registry.js";
@@ -591,19 +590,23 @@ describe("applyRegistryToSpeakers centroid adaptation", () => {
     assert.match(applied.matches[0], /matched "Ann"/);
   });
 
-  it("clear near-miss attaches a centroid instead of registering a duplicate", () => {
+  it("keeps a below-threshold sample separate from a named profile", () => {
     const e1 = basis(0);
     const e2 = basis(1);
-    const reg: SpeakerRegistry = { version: 1, speakers: [row("ann", e1)] };
-    const sample = mixAt(CENTROID_ATTACH_PORCH + 0.05, e1, e2); // in [porch, threshold)
-    const applied = applyRegistryToSpeakers(new Map([["Speaker 1", sample]]), "m1", reg, 0.75, "diarizer-manager");
+    const ann = row("ann", e1, { name: "Ann", centroids: [e1], matchCount: 3 });
+    const before = structuredClone(ann);
+    const reg: SpeakerRegistry = { version: 1, speakers: [ann] };
+    const sample = mixAt(0.8, e1, e2);
+    const applied = applyRegistryToSpeakers(new Map([["Speaker 1", sample]]), "m1", reg, 0.85, "diarizer-manager");
 
-    assert.equal(reg.speakers.length, 1, "no duplicate registered");
-    assert.equal(reg.speakers[0].id, "ann");
-    assert.equal(reg.speakers[0].centroids!.length, 2);
-    assert.equal(applied.speakerMeta.get("Speaker 1")?.fresh, false);
-    assert.equal(applied.speakerMeta.get("Speaker 1")?.globalSpeakerId, "ann");
-    assert.match(applied.matches[0], /attached centroid/);
+    assert.deepStrictEqual(ann, before);
+    assert.equal(reg.speakers.length, 2);
+    assert.equal(reg.speakers[1].name, null);
+    assert.equal(applied.labelOverrides.has("Speaker 1"), false);
+    assert.deepStrictEqual(applied.speakerMeta.get("Speaker 1"), {
+      globalSpeakerId: reg.speakers[1].id, matchedName: null, score: 0.8, fresh: true,
+    });
+    assert.match(applied.matches[0], /registered \(unnamed\) @ 0\.8000/);
   });
 
   it("ambiguous near-miss registers fresh (two prior entries nearly equidistant)", () => {
@@ -620,17 +623,4 @@ describe("applyRegistryToSpeakers centroid adaptation", () => {
     assert.equal(applied.speakerMeta.get("Speaker 1")?.fresh, true);
   });
 
-  it("a second same-run label cannot widen an already-consumed entry", () => {
-    const e1 = basis(0);
-    const e2 = basis(1);
-    const e3 = basis(2);
-    const reg: SpeakerRegistry = { version: 1, speakers: [row("ann", e1)] };
-    const first = mixAt(0.7, e1, e2);
-    const secondSample = mixAt(0.72, e1, e3);
-    const applied = applyRegistryToSpeakers(new Map([["Speaker 1", first], ["Speaker 2", secondSample]]), "m1", reg, 0.75, "diarizer-manager");
-
-    assert.equal(reg.speakers[0].centroids!.length, 2, "first label attached");
-    assert.equal(reg.speakers.length, 2, "second label registered fresh, not attached");
-    assert.match(applied.matches.join("\n"), /registered \(unnamed\)/);
-  });
 });

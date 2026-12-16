@@ -152,7 +152,7 @@ test("runMicEchoAttributionStep", async (t) => {
     { source: "mic", chunkIndex: 3, timestamp: "14:30:30", text: "это говорит сам пользователь" },
   ];
 
-  await t.test("embeds each timed mic utterance separately and excludes only the covered echo", async () => {
+  await t.test("drops only the timed mic echo even when its system copy has another chunk index", async () => {
     const dir = mkdtempSync(join(tmpdir(), "meet-test-mic-echo-"));
     try {
       const analysisBin = join(dir, "embed");
@@ -166,14 +166,19 @@ test("runMicEchoAttributionStep", async (t) => {
         'process.stdout.write(JSON.stringify({ embedding: Array.from({ length: 256 }, (_, i) => Number(i === match)) }));',
       ].join("\n"), { mode: 0o755 });
       writeFileSync(join(dir, "mic-001.wav"), makeSineWav(440, 32000));
+      writeFileSync(join(dir, "sys-002.wav"), makeSineWav(440, 32000));
+      const session = makeSession(dir);
+      for (const wav of ["mic-001.wav", "sys-002.wav"]) {
+        writeFileSync(join(dir, `${wav}.timing.json`), JSON.stringify([{ sampleOffset: 0, unixMs: Date.parse(session.startedAt) }]));
+      }
       const common = { chunkIndex: 1, timestamp: "14:30:00" };
       const echo = { ...common, source: "mic" as const, text: "Пора начинать", chunkSpan: { fromMs: 0, toMs: 500 } };
-      const sys = { ...echo, source: "sys" as const };
+      const sys = { ...echo, source: "sys" as const, chunkIndex: 2 };
       const reply = { ...common, source: "mic" as const, text: "Секунду", chunkSpan: { fromMs: 500, toMs: 1250 } };
       const droppedEchoKeys = new Set<string>();
 
       const result = await runMicEchoAttributionStep(
-        makeSession(dir), { ...baseConfig, analysisBin, lowerProcessPriority: false },
+        session, { ...baseConfig, analysisBin, lowerProcessPriority: false },
         [echo, sys, reply], SPEAKERS, new Map(), new Set([1]), new Map(), {},
         assert.fail, noop, droppedEchoKeys,
       );

@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { projectSpeechToCaptureTime, type CaptureTiming } from "./capture-timing.js";
 import {
   filterEntries,
   isDuplicate,
@@ -185,6 +186,27 @@ describe("filterEntries", () => {
 
     const negated = { ...sys, segments: [{ ...echo, text: "Не выпустим релиз в пятницу" }] };
     assert.deepEqual(filterEntries([{ ...mic, segments: [echo] }, negated], config)[0].segments, [echo]);
+  });
+
+  it("uses the capture clock across chunk boundaries and keeps speech spanning a pause", () => {
+    const text = "Выпустим релиз в пятницу";
+    const echo = { fromMs: 100, toMs: 900, text };
+    const acrossPause = { fromMs: 1000, toMs: 2000, text };
+    const reply = { fromMs: 2300, toMs: 2500, text: "Нет." };
+    const mic = { ...makeResult("mic", 2, text), segments: [echo, acrossPause, reply] };
+    const sys = { ...makeResult("sys", 1, text), segments: [
+      { fromMs: 28100, toMs: 28900, text },
+      { fromMs: 29000, toMs: 30000, text },
+    ] };
+    const session = { startedAt: "2026-12-16T12:00:00Z", chunkDurationSeconds: 30 };
+    const start = Date.parse(session.startedAt);
+    const timing: CaptureTiming = new Map([
+      ["mic-002.wav", [{ sampleOffset: 0, unixMs: start + 28000 }, { sampleOffset: 24000, unixMs: start + 70000 }]],
+      ["sys-001.wav", [{ sampleOffset: 0, unixMs: start }]],
+    ]);
+    const kept = filterEntries([sys, mic], config, [],
+      (source, index, segment) => projectSpeechToCaptureTime(session, timing, source, index, segment));
+    assert.deepStrictEqual(kept.find(({ source }) => source === "mic")?.segments, [acrossPause, reply]);
   });
 
   it("drops mic acknowledgement during sys speech", () => {

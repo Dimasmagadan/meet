@@ -66,15 +66,20 @@ describe("LiveSpeakerLabeler.identify (sys)", () => {
     // Degraded chunk (0.68 < 0.7 threshold, >= porch) keeps that number.
     const weak = l.identify("sys", mixAt(0.68, basis(0), basis(1)));
     assert.equal(weak?.speaker, "Speaker 1");
-    assert.equal(weak?.globalSpeakerId, "a1");
+    assert.equal(weak?.globalSpeakerId, null);
   });
 
-  it("keeps a named identity's label and id for a near-threshold chunk", () => {
-    const l = labelerWith([row("a1", basis(0), { name: "Ann" })]);
-    const weak = l.identify("sys", mixAt(0.68, basis(0), basis(1)));
-    assert.equal(weak?.speaker, "Ann");
-    assert.equal(weak?.matchedName, "Ann");
-    assert.equal(weak?.globalSpeakerId, "a1");
+  it("reserves the registry name and id for chunks that reach the configured threshold", () => {
+    const l = labelerWith([row("a1", basis(0), { name: "Ann" })], 0.85);
+    const weak = mixAt(0.8, basis(0), basis(1));
+    const confident = l.identify("sys", basis(0));
+    assert.equal(confident?.speaker, "Ann");
+    assert.equal(confident?.globalSpeakerId, "a1");
+    const anonymous = l.identify("sys", weak);
+    assert.equal(anonymous?.speaker, "Speaker 1");
+    assert.equal(anonymous?.matchedName, null);
+    assert.equal(anonymous?.globalSpeakerId, null);
+    assert.deepStrictEqual(l.identify("sys", weak), anonymous);
   });
 
   it("an unknown voice files a session-local print reused by later chunks", () => {

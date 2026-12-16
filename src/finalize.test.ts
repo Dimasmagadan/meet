@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -103,6 +104,18 @@ test("mergeRecoveryEntries", async (t) => {
     ];
     const merged = mergeRecoveryEntries(sessionEntries, fallback, new Map([["mic-001", "live"]]));
     assert.strictEqual(merged.length, 1);
+  });
+
+  await t.test("restores snapshot speech spans while keeping new live text", () => {
+    const snapshot: TranscriptEntry[] = [
+      { source: "sys", chunkIndex: 1, timestamp: "14:30:01", text: "Согласуем?", speaker: "Speaker 1", chunkSpan: { fromMs: 1000, toMs: 1600 } },
+      { source: "sys", chunkIndex: 1, timestamp: "14:30:02", text: "Нет.", speaker: "Speaker 2", chunkSpan: { fromMs: 2000, toMs: 2200 } },
+      { source: "sys", chunkIndex: 2, timestamp: "14:30:30", text: "prior draft" },
+    ];
+    const live: TranscriptEntry = { ...snapshot[2], text: "new live text" };
+    const reconstructed: TranscriptEntry = { source: "sys", chunkIndex: 1, timestamp: "14:30:00", text: "Согласуем? Нет." };
+    const merged = mergeRecoveryEntries([reconstructed, live], snapshot, new Map());
+    assert.deepStrictEqual(merged, [snapshot[0], snapshot[1], live]);
   });
 });
 
@@ -622,9 +635,22 @@ test("finalize keeps quiet live text and audio for retry without restoring echo 
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-of" ]; then
     case "$2" in
-      */sys-001) echo '{"transcription":[{"text":"common remote phrase","offsets":{"from":650,"to":950}}]}' > "$2.json" ;;
+      */sys-001)
+        if [ -f "$2.empty" ]; then
+          echo '{"transcription":[]}' > "$2.json"
+        else
+          echo '{"transcription":[{"text":"common remote phrase","offsets":{"from":650,"to":800}},{"text":"another remote phrase","offsets":{"from":810,"to":950}}]}' > "$2.json"
+        fi ;;
+      */mic-001)
+        if [ -f "$2.fail" ]; then exit 1; fi
+        echo '{"transcription":[]}' > "$2.json" ;;
+      */mic-002)
+        if [ -f "$2.fail" ]; then exit 1; fi
+        echo '{"transcription":[]}' > "$2.json" ;;
       */mic-003) echo '{"transcription":[{"text":"[music]"}]}' > "$2.json" ;;
-      */mic-004) exit 1 ;;
+      */mic-004)
+        if [ -f "$2.fail" ]; then exit 1; fi
+        echo '{"transcription":[{"text":"[music]"}]}' > "$2.json" ;;
       *) echo '{"transcription":[]}' > "$2.json" ;;
     esac
     exit
@@ -651,6 +677,7 @@ done
     for (const chunk of chunks) {
       writeFileSync(join(dir, chunk.wav), makeSineWav(440, 16000, 16000, 0.001));
     }
+    for (const wav of ["mic-001", "mic-004"]) writeFileSync(join(dir, `${wav}.fail`), "");
     writeFileSync(join(dir, "entries.jsonl"), records.map((record) => JSON.stringify(record)).join("\n") + "\n");
     const session: Session = {
       id: "test-empty-pass", title: "Empty pass", mode: "full",
@@ -676,10 +703,12 @@ done
     const first = await finalizeSession(dir, options);
     assert.deepStrictEqual(first.entries.map(({ source, text }) => [source, text]), [
       ["sys", "common remote phrase"],
+      ["sys", "another remote phrase"],
       ["mic", "quiet live phrase"],
     ]);
     assert.deepStrictEqual(first.entries.map(({ timestamp }) => timestamp), [
       formatRecordingTimestamp(startedAt + 43150),
+      formatRecordingTimestamp(startedAt + 43310),
       formatRecordingTimestamp(startedAt + 120000),
     ]);
     assert.match(first.session.lastError ?? "", /unrecovered audio in chunks: mic-004/);
@@ -687,15 +716,49 @@ done
     assert.ok(existsSync(join(dir, "mic-002.wav")));
     assert.ok(existsSync(join(dir, "mic-004.wav")));
 
-    rmSync(join(dir, "entries.jsonl"));
+    for (const wav of ["mic-001", "mic-004"]) rmSync(join(dir, `${wav}.fail`));
+    writeFileSync(join(dir, "mic-001.wav"), "corrupt WAV");
+    writeFileSync(join(dir, "sys-001.empty"), "");
+    writeFileSync(join(dir, "mic-002.fail"), "");
     const preserved = await finalizeSession(dir, options);
-    assert.deepStrictEqual(preserved.entries.find(({ text }) => text === "quiet live phrase"), first.entries[1]);
+    assert.deepStrictEqual(preserved.entries, first.entries);
+    assert.match(preserved.session.lastError ?? "", /empty final transcription, kept live text for chunks: sys-001/);
+    assert.match(preserved.session.lastError ?? "", /final transcription failed, kept live text for chunks: mic-002/);
+    assert.doesNotMatch(preserved.session.lastError ?? "", /mic-001/);
 
+    rmSync(join(dir, "entries.jsonl"));
+    rmSync(join(dir, "sys-001.empty"));
+    const finalizeCli = () => spawnSync(process.execPath, [join(import.meta.dirname, "main.js"), "finalize", dir], {
+      encoding: "utf-8", timeout: 20_000,
+    });
+    const failedWithFallback = finalizeCli();
+    assert.ifError(failedWithFallback.error);
+    assert.equal(failedWithFallback.status, 1, failedWithFallback.stdout + failedWithFallback.stderr);
+    assert.match(failedWithFallback.stdout, /Retry needed:/);
+    assert.match(await readFile(outputFile, "utf-8"), /quiet live phrase/);
+    const saved: Session = JSON.parse(await readFile(join(dir, "session.json"), "utf-8"));
+    assert.equal(saved.status, "error");
+    assert.equal(saved.lastError, "final transcription failed, kept live text for chunks: mic-002");
+    assert.ok(existsSync(join(dir, "mic-002.wav")));
+
+    const interrupted = await finalizeSession(dir, {
+      ...options,
+      onProgress(message) {
+        if (message.startsWith("Final pass: ")) throw new Error("test interruption after a chunk");
+      },
+    });
+    assert.deepStrictEqual(interrupted.entries, first.entries);
+    assert.equal(interrupted.session.status, "error");
+    assert.equal(interrupted.session.lastError, "final pass interrupted: test interruption after a chunk");
+    assert.ok(existsSync(join(dir, "mic-002.wav")));
+
+    writeFileSync(join(dir, "mic-001.wav"), makeSineWav(440, 16000, 16000, 0.001));
     writeFileSync(whisperBin, `#!/bin/sh
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "-of" ]; then
     case "$2" in
-      */mic-001|*/sys-001) echo '{"transcription":[{"text":"common remote phrase","offsets":{"from":650,"to":950}}]}' > "$2.json" ;;
+      */sys-001) echo '{"transcription":[{"text":"common remote phrase","offsets":{"from":650,"to":950}}]}' > "$2.json" ;;
+      */mic-001) echo '{"transcription":[{"text":"distinct speech from new decode","offsets":{"from":650,"to":950}}]}' > "$2.json" ;;
       */mic-003) echo '{"transcription":[{"text":"[music]"}]}' > "$2.json" ;;
       *) echo '{"transcription":[{"text":"recovered final text"}]}' > "$2.json" ;;
     esac
@@ -704,10 +767,12 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 `);
-    const retry = await finalizeSession(dir, options);
-    assert.equal(retry.session.status, "done");
-    assert.equal(retry.session.lastError, null);
+    const retry = finalizeCli();
+    assert.ifError(retry.error);
+    assert.equal(retry.status, 0, retry.stdout + retry.stderr);
+    assert.match(retry.stdout, /Done:/);
     assert.match(await readFile(outputFile, "utf-8"), /recovered final text/);
+    assert.match(await readFile(outputFile, "utf-8"), /distinct speech from new decode/);
     assert.equal(await readFile(join(tempHome, "transcript.live.md"), "utf-8"), originalDraft);
     assert.equal(existsSync(dir), false);
   } finally {

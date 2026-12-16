@@ -22,12 +22,8 @@ import { acquireRegistryLock, releaseRegistryLock } from "./locks.js";
 import { shellQuote } from "./speakers-suggest.js";
 
 // Cosine above which two registry voices are surfaced as possible duplicates.
-// Aligned with CENTROID_ATTACH_PORCH (0.65): at or above the porch the registry
-// itself already treats a near-miss as "same voice through another channel", so
-// remaining pairs there are missed attaches or pre-porch registrations. Below
-// it the WeSpeaker space has a high similarity floor — thresholding at 0.55
-// flagged a dozen unrelated pairs per voice. Tunable per run via
-// `meet speakers identify --dup-threshold`.
+// Thresholding at 0.55 flagged a dozen unrelated pairs per voice.
+// Tunable per run via `meet speakers identify --dup-threshold`.
 export const DEFAULT_DUP_THRESHOLD = 0.65;
 
 const SAMPLE_LIMIT = 12;

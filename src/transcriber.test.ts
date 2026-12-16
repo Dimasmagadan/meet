@@ -279,19 +279,19 @@ describe("buildWhisperArgs", () => {
     ]);
   });
 
-  it("builds the final invocation (json, final thresholds, beam-search)", () => {
+  it("builds the final invocation (full JSON, final thresholds, beam-search)", () => {
     const args = buildWhisperArgs(baseConfig, {
       modelPath: "/m/medium.bin",
       inputPath: "/s/sys-001.wav",
       outputBase: "/s/out",
-      format: "json",
+      format: "json-full",
       pass: "final",
     });
     assert.deepStrictEqual(args, [
       "-m", "/m/medium.bin",
       "-l", "ru",
       "-f", "/s/sys-001.wav",
-      "-oj",
+      "-ojf",
       "-of", "/s/out",
       "--suppress-nst",
       "-sow",

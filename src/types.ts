@@ -200,6 +200,12 @@ export interface MeetingStats {
   monthKey: string;
 }
 
+export interface TimedWord {
+  fromMs: number;
+  toMs: number;
+  text: string;
+}
+
 export interface TranscriptEntry {
   source: "mic" | "sys" | "file";
   chunkIndex: number;
@@ -207,6 +213,7 @@ export interface TranscriptEntry {
   text: string;
   speaker?: string;
   chunkSpan?: { fromMs: number; toMs: number };
+  words?: TimedWord[];
 }
 
 export interface EntryRecord {

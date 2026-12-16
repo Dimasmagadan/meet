@@ -20,9 +20,6 @@ export const MAX_CENTROIDS = 3;
 // EMA factor when folding a confirmed match's embedding into its nearest
 // centroid: adapts the print to channel drift without losing identity.
 export const EMA_ALPHA = 0.9;
-// Below-threshold-but-close score at which a miss stops creating a duplicate
-// entry and instead widens the nearest existing speaker with a new centroid.
-export const CENTROID_ATTACH_PORCH = 0.65;
 // Live-path guard: when the best match leads the second-best by less than
 // this, identification is treated as inconclusive (finalization is unaffected
 // — its one-to-one assignment is deterministic regardless of margins).
@@ -165,19 +162,6 @@ function emaUpdateCentroid(speaker: RegistrySpeaker, emb: number[]): void {
     }
   }
   cs[idx] = l2Normalize(cs[idx].map((x, i) => EMA_ALPHA * x + (1 - EMA_ALPHA) * emb[i]));
-  speaker.embedding = cs[0];
-}
-
-// Widens an existing speaker with a new voice variant; a full slot list folds
-// into the nearest variant instead (identity diversity beats unbounded growth).
-function attachCentroid(speaker: RegistrySpeaker, emb: number[]): void {
-  if (!hasValidCentroids(speaker.centroids)) speaker.centroids = [speaker.embedding];
-  const cs = speaker.centroids!;
-  if (cs.length < MAX_CENTROIDS) {
-    cs.push(l2Normalize([...emb]));
-  } else {
-    emaUpdateCentroid(speaker, emb);
-  }
   speaker.embedding = cs[0];
 }
 
@@ -371,59 +355,24 @@ export function applyRegistryToSpeakers(
         `${iso} ${meetingId} ${m.speaker.id} matched "${m.speaker.name ?? ""}" @ ${m.score.toFixed(4)} (threshold ${threshold})`,
       );
     } else {
-      // Audit the top-2 prior scores even on a miss (0 when registry empty).
+      // Audit the nearest eligible prior score even on a miss.
       // Same-run registrations are not "prior" — exclude them so the audit
       // reflects only pre-existing entries.
       let nearest = 0;
-      let second = 0;
-      let nearestEntry: RegistrySpeaker | null = null;
       for (const s of registry.speakers) {
         if (s.quarantined || s.backend !== backend) continue;
         if (claimedThisRun.has(s.id)) continue;
-        const score = bestCosineAgainstSpeaker(emb, s);
-        if (score > nearest) {
-          second = nearest;
-          nearest = score;
-          nearestEntry = s;
-        } else if (score > second) {
-          second = score;
-        }
+        nearest = Math.max(nearest, bestCosineAgainstSpeaker(emb, s));
       }
-      // A near-miss that is clearly closest to exactly one existing person is
-      // the same voice seen through another channel: widen that person with a
-      // centroid instead of registering a duplicate. Ambiguous or far misses
-      // register fresh.
-      if (
-        nearestEntry
-        && nearest >= CENTROID_ATTACH_PORCH
-        && nearest < threshold
-        && (second === 0 || nearest - second >= AMBIGUITY_MARGIN)
-      ) {
-        attachCentroid(nearestEntry, emb);
-        nearestEntry.matchCount += 1;
-        // Claim like a match: a second label must never widen (or fresh-register
-        // against) the same entry within this run.
-        claimedThisRun.add(nearestEntry.id);
-        speakerMeta.set(label, {
-          globalSpeakerId: nearestEntry.id,
-          matchedName: nearestEntry.name,
-          score: nearest,
-          fresh: false,
-        });
-        matches.push(
-          `${iso} ${meetingId} ${nearestEntry.id} attached centroid @ ${nearest.toFixed(4)} (threshold ${threshold}, porch ${CENTROID_ATTACH_PORCH})`,
-        );
-      } else {
-        const created = registerSpeaker(emb, meetingId, registry, backend, now);
-        claimedThisRun.add(created.id);
-        speakerMeta.set(label, {
-          globalSpeakerId: created.id,
-          matchedName: null,
-          score: nearest,
-          fresh: true,
-        });
-        matches.push(`${iso} ${meetingId} ${created.id} registered (unnamed) @ ${nearest.toFixed(4)}`);
-      }
+      const created = registerSpeaker(emb, meetingId, registry, backend, now);
+      claimedThisRun.add(created.id);
+      speakerMeta.set(label, {
+        globalSpeakerId: created.id,
+        matchedName: null,
+        score: nearest,
+        fresh: true,
+      });
+      matches.push(`${iso} ${meetingId} ${created.id} registered (unnamed) @ ${nearest.toFixed(4)}`);
     }
   }
 
@@ -439,8 +388,7 @@ export function forgetSpeaker(registry: SpeakerRegistry, globalId: string): bool
 
 // The manual fix for duplicate rows that accumulated below the match threshold
 // before anyone named them. `keep` survives with the union of voice variants
-// (keep's own first, capped at MAX_CENTROIDS — the same "identity diversity
-// beats unbounded growth" trade-off as attachCentroid), the summed match count
+// (keep's own first, capped at MAX_CENTROIDS), the summed match count
 // and the earliest creation metadata; the dropped row is spliced out. Same-
 // backend only: matching is backend-scoped, so a cross-backend merge would
 // produce a print that can never match again. Mutates `registry` in place,

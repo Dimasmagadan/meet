@@ -11,11 +11,11 @@ Local meeting transcription for macOS (Apple Silicon). Records mic + system audi
 - **Local transcription** — whisper.cpp with Metal GPU acceleration, no internet required
 - **Speaker diarization** — system audio labeled "Speaker 1", "Speaker 2", ... on the final pass (falls back to "Others" if diarization is off/unavailable); mic is always "Me"
 - **Mic echo attribution** — each timed mic utterance is checked separately. A remote voice match is dropped when overlapping system audio already contains the same words, or relabeled to the remote speaker when the mic has the only copy.
-- **Live speaker labels** — with the cross-session registry enabled, each chunk is matched against known voices during recording (~0.3 s on-device per chunk), so named people show up live instead of "Others"
+- **Live speaker labels** — with the cross-session registry enabled, each chunk is matched against known voices during recording (~0.3 s on-device per chunk). A person's name appears when the match reaches the configured threshold and clears the ambiguity check.
 - **Speaker rename** — `meet rename` swaps a diarized label for a real name across a finished meeting's output
 - **Talk-time stats** — per-speaker duration/percentage footer on every finalized transcript
 - **Live transcription** — chunks processed during recording, transcript written incrementally
-- **Final retranscription pass** — the final model emits timestamped speech segments. Diarization assigns speakers to individual segments. With a current AudioCapture build, final timestamps include pauses and capture restarts.
+- **Final retranscription pass** — the final model emits timestamped speech segments. Diarization uses word timings when available to split a segment across a speaker change. Ambiguous speech is labeled `Unknown`. With a current AudioCapture build, final timestamps include pauses and capture restarts.
 - **Parakeet A/B pass** (optional) — re-transcribes with Parakeet-TDT alongside whisper for manual quality comparison
 - **Custom vocabulary** — hot-reloadable `vocabulary.json` biases whisper toward rare names/jargon
 - **File import** — transcribe existing audio/video files (m4a, mp3, mp4, wav, etc.)
@@ -24,7 +24,7 @@ Local meeting transcription for macOS (Apple Silicon). Records mic + system audi
 - **Attention alerts** — macOS notification + terminal recap when someone says your name during a call
 - **Live extractive summary** — rolling `summary.md` next to `transcript.md`, resource-aware (pauses under load)
 - **Meeting index** (optional) — Summary/Decisions/Action Items via opencode, for both imports and live recordings
-- **Crash safety** — finalized chunks and transcript survive hard kills. If the final model returns no text for a chunk with a live result, the transcript keeps the live text and the session keeps its audio for retry.
+- **Crash safety** — finalized chunks and transcript survive hard kills. Meet can retain draft text and audio after a failed or empty final decode. Foreground `meet finalize` exits with status `1` when the session needs another attempt.
 - **Russian language** optimized (configurable for any language)
 
 ## Prerequisites
@@ -79,7 +79,7 @@ meet transcribe <files...>      Transcribe audio/video files
 meet setup                      Check dependencies and configuration
 meet doctor [mic|full]          Test audio capture (12-second health check)
 meet list                       List past meetings
-meet finalize <sessionDir>      Finalize a stopped recording session
+meet finalize <sessionDir>      Finalize or retry a recording session
 meet tag <sessionDir> <tags...> Replace the tag selection of a running session
 meet tags [--session <dir>]    List defined tags / a session's current selection
 meet retitle <sessionDir> <t>   Change the title of a running session (pending on stop)
@@ -284,14 +284,14 @@ Config file: `~/.meet/config.json` (written by `meet model`, read with defaults 
 | `vocabularyReload` | `true` | Hot-reload the vocabulary file on change |
 | `diarizationEnabled` | `true` | Speaker diarization on the final pass |
 | `diarizationMinOverlap` | `0.3` | Below this chunk-overlap ratio, a sys entry stays "Others" |
-| `micDiarizationEnabled` | `false` | Diarize the mic channel too — splits multi-voice mic recordings (in-person calls) into Me/Speaker N and folds leaked remote speech into the sys speakers' labels on speaker calls; needs `meet speakers enroll-self` |
+| `micDiarizationEnabled` | `false` | Diarize the mic channel into Me/Speaker N. Match leaked remote speech by voiceprint or by overlapping speech on the capture clock. Requires `meet speakers enroll-self`. |
 | `diarizationAbPass` | `false` | Run an opt-in offline-VBx diarizer A/B pass after the primary diarization, writing `diarization-ab-report.json` |
 | `analysisBin` | resolved like `captureBin` | Path to the `AudioAnalysis` binary |
 | `parakeetComparePass` | `true` | Run the Parakeet A/B pass after finalize |
 | `opencodeIndexPass` | `false` | Generate `index.md` (Summary/Decisions/Action Items) after `meet start` recordings finalize |
 | `liveSpeakerLabels` | `true` | Live per-chunk speaker identification (requires `speakerRegistryEnabled`) |
-| `liveSpeakerMatchThreshold` | `0.7` | Cosine threshold for live speaker labels (lower than the finalize threshold) |
-| `micEchoAttribution` | `true` | Voice-match mic-channel echo against the diarized speakers on finalize: no-headset leak of the remote party is dropped (when the sys text already covers it) or relabeled "Me" → "Speaker N" instead of staying under "Me" |
+| `liveSpeakerMatchThreshold` | `0.7` | Minimum cosine for live registry identification. A near match can reuse an anonymous session label. |
+| `micEchoAttribution` | `true` | Match mic echo to diarized speakers. Timed copies are compared on the capture clock. Retries remember chunks removed as echo. Mic-only text is relabeled. |
 | `micEchoMatchThreshold` | `0.7` | Cosine threshold for the mic echo attribution (below the finalize threshold — echo-degraded voiceprints score lower) |
 | `attentionAlerts` | `true` | Master switch for live trigger-word alerts |
 | `triggersPath` | `./triggers.json` | Trigger word list |
@@ -315,6 +315,7 @@ Config file: `~/.meet/config.json` (written by `meet model`, read with defaults 
 | `gateHeavyPasses` | `true` | Master switch for the system-pressure gates |
 | `lowerProcessPriority` | `true` | Wrap whisper-cli/AudioAnalysis in `taskpolicy -c utility` so the Swift capture keeps priority |
 | `speakerRegistryEnabled` | `false` | Cross-session voiceprint registry (opt-in, biometric; required for live speaker labels) |
+| `speakerMatchThreshold` | `0.75` | Minimum cosine for updating an existing voiceprint during finalization. Below this threshold, the voice gets a separate unnamed entry for review. |
 
 ### Phrasebook
 

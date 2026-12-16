@@ -144,6 +144,24 @@ describe("assignSpeakers", () => {
     assert.strictEqual(result[0].speaker, "Speaker 2");
   });
 
+  it("keeps a short reply from being attributed to the majority speaker in a timed segment", () => {
+    const offsets = new Map<number, ChunkOffset>([[1, { start: 30, end: 60 }]]);
+    const segments: DiarSegment[] = [
+      { start: 30, end: 46, speaker: "1" },
+      { start: 46, end: 47, speaker: "2" },
+    ];
+    const entries = [
+      { ...baseEntry(1), text: "Согласуем? Нет.", chunkSpan: { fromMs: 0, toMs: 17000 } },
+      { ...baseEntry(1), text: "Согласуем?", chunkSpan: { fromMs: 0, toMs: 16000 } },
+      { ...baseEntry(1), text: "Нет.", chunkSpan: { fromMs: 16000, toMs: 17000 } },
+    ];
+    assert.deepStrictEqual(assignSpeakers(entries, segments, offsets), [
+      { ...entries[0], speaker: "Unknown" },
+      { ...entries[1], speaker: "Speaker 1" },
+      { ...entries[2], speaker: "Speaker 2" },
+    ]);
+  });
+
   it("leaves speaker unset when overlap is below the threshold", () => {
     const entries = [baseEntry(1)];
     const offsets = new Map<number, ChunkOffset>([[1, { start: 0, end: 15 }]]);
@@ -340,12 +358,14 @@ describe("computeChunkOffsets", () => {
 });
 
 describe("mergeMicClustersWithSys", () => {
+  const session = { startedAt: "2026-12-16T12:00:00Z", chunkDurationSeconds: 30 };
+  const legacyClock = { session, captureTiming: new Map() };
   // 4 chunks of 30s per channel, no missing indices: chunk i -> [30i, 30(i+1)]
   const micOffsets = new Map<number, ChunkOffset>();
   const sysOffsets = new Map<number, ChunkOffset>();
   for (let i = 0; i < 4; i++) {
-    micOffsets.set(i, { start: i * 30, end: (i + 1) * 30 });
-    sysOffsets.set(i, { start: i * 30, end: (i + 1) * 30 });
+    micOffsets.set(i + 1, { start: i * 30, end: (i + 1) * 30 });
+    sysOffsets.set(i + 1, { start: i * 30, end: (i + 1) * 30 });
   }
 
   const unit = (i: number): number[] => {
@@ -356,6 +376,7 @@ describe("mergeMicClustersWithSys", () => {
 
   it("labels self clusters as Me before anything else", () => {
     const result = mergeMicClustersWithSys({
+      ...legacyClock,
       segments: [{ start: 0, end: 60, speaker: "1" }],
       embeddings: { "1": unit(0) },
       micOffsets,
@@ -371,6 +392,7 @@ describe("mergeMicClustersWithSys", () => {
 
   it("adopts a sys label by voiceprint when the cluster centroid matches cleanly", () => {
     const result = mergeMicClustersWithSys({
+      ...legacyClock,
       segments: [{ start: 0, end: 60, speaker: "2" }],
       embeddings: { "2": unit(3) },
       micOffsets,
@@ -392,6 +414,7 @@ describe("mergeMicClustersWithSys", () => {
     // by voice, but its span sits entirely inside Speaker 1's playback.
     const mixed = unit(3).map((x, i) => (i === 4 ? x : x * 0.5));
     const result = mergeMicClustersWithSys({
+      ...legacyClock,
       segments: [{ start: 0, end: 60, speaker: "2" }],
       embeddings: { "2": mixed },
       micOffsets,
@@ -409,6 +432,7 @@ describe("mergeMicClustersWithSys", () => {
 
   it("adopts a sys label by time-overlap when the cluster speaks only during that speaker", () => {
     const result = mergeMicClustersWithSys({
+      ...legacyClock,
       segments: [{ start: 0, end: 60, speaker: "3" }],
       embeddings: { "3": new Array(256).fill(0.01) },
       micOffsets,
@@ -425,6 +449,7 @@ describe("mergeMicClustersWithSys", () => {
     // Crosstalk guard: a voice on the mic for a full minute while the sys
     // speaker is audible for only a quarter of it is not that speaker's bleed.
     const result = mergeMicClustersWithSys({
+      ...legacyClock,
       segments: [{ start: 0, end: 60, speaker: "2" }],
       embeddings: { "2": new Array(256).fill(0.02) },
       micOffsets,
@@ -438,8 +463,24 @@ describe("mergeMicClustersWithSys", () => {
     assert.ok(result.freshLabels.has("Speaker 2"));
   });
 
+  it("keeps a local voice separate from unrelated playback in the same legacy chunk", () => {
+    const result = mergeMicClustersWithSys({
+      ...legacyClock,
+      micOffsets,
+      sysOffsets,
+      segments: [{ start: 1, end: 3, speaker: "mic" }],
+      sysSegments: [{ start: 20, end: 24, speaker: "Speaker 1" }],
+      embeddings: {},
+      sysCentroids: new Map(),
+      selfRawIds: new Set(),
+      voiceThreshold: 0.75,
+    });
+    assert.equal(result.labelByRaw.get("mic"), "Speaker 2");
+  });
+
   it("continues fresh numbering after the highest sys speaker number", () => {
     const result = mergeMicClustersWithSys({
+      ...legacyClock,
       segments: [
         { start: 0, end: 30, speaker: "1" },
         { start: 90, end: 120, speaker: "2" },
@@ -461,6 +502,7 @@ describe("mergeMicClustersWithSys", () => {
 
   it("with no sys segments, numbers fresh clusters from 1 (old sys-dead behavior)", () => {
     const result = mergeMicClustersWithSys({
+      ...legacyClock,
       segments: [
         { start: 0, end: 60, speaker: "1" },
         { start: 60, end: 120, speaker: "2" },
@@ -476,5 +518,29 @@ describe("mergeMicClustersWithSys", () => {
     assert.equal(result.labelByRaw.get("1"), "Me");
     assert.equal(result.labelByRaw.get("2"), "Speaker 1");
     assert.equal(result.adoptedLabels.size, 0);
+  });
+
+  it("uses the capture clock after a pause and across different chunk indices", () => {
+    const start = Date.parse(session.startedAt);
+    const result = mergeMicClustersWithSys({
+      session,
+      captureTiming: new Map([
+        ["mic-002.wav", [{ sampleOffset: 0, unixMs: start + 30000 }, { sampleOffset: 16000, unixMs: start + 62000 }]],
+        ["sys-002.wav", [{ sampleOffset: 0, unixMs: start + 30000 }]],
+        ["sys-003.wav", [{ sampleOffset: 0, unixMs: start + 60000 }]],
+      ]),
+      segments: [{ start: 0.9, end: 3, speaker: "mic" }],
+      embeddings: {},
+      micOffsets: new Map([[2, { start: 0, end: 3 }]]),
+      sysOffsets: new Map([[2, { start: 0, end: 30 }], [3, { start: 30, end: 60 }]]),
+      sysSegments: [
+        { start: 0, end: 30, speaker: "Speaker 1" },
+        { start: 32, end: 34, speaker: "Speaker 2" },
+      ],
+      sysCentroids: new Map(),
+      selfRawIds: new Set(),
+      voiceThreshold: 0.75,
+    });
+    assert.equal(result.labelByRaw.get("mic"), "Speaker 2");
   });
 });

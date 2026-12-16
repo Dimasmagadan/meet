@@ -1,0 +1,45 @@
+{
+  "samples": [
+    {
+      "id": "synthetic-overlap",
+      "durationSeconds": 6,
+      "reference": {
+        "utterances": [
+          { "speaker": "A", "text": "Проверяем отчёт" },
+          { "speaker": "B", "text": "Да" },
+          { "speaker": "A", "text": "До пятницы" }
+        ],
+        "segments": [
+          { "speaker": "A", "start": 0, "end": 2 },
+          { "speaker": "B", "start": 1, "end": 2 },
+          { "speaker": "A", "start": 3, "end": 4 }
+        ]
+      },
+      "hypotheses": {
+        "synthetic-merged": {
+          "utterances": [
+            { "speaker": "X", "text": "Проверяем отчёт" },
+            { "speaker": "X", "text": "До пятницы" }
+          ],
+          "segments": [
+            { "speaker": "X", "start": 0, "end": 2 },
+            { "speaker": "X", "start": 3, "end": 4 },
+            { "speaker": "X", "start": 5, "end": 6 }
+          ]
+        },
+        "synthetic-matched": {
+          "utterances": [
+            { "speaker": "2", "text": "Проверяем отчёт" },
+            { "speaker": "1", "text": "Да" },
+            { "speaker": "2", "text": "До пятницы" }
+          ],
+          "segments": [
+            { "speaker": "2", "start": 0, "end": 2 },
+            { "speaker": "1", "start": 1, "end": 2 },
+            { "speaker": "2", "start": 3, "end": 4 }
+          ]
+        }
+      }
+    }
+  ]
+}

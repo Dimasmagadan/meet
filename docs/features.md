@@ -41,11 +41,11 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 
 - **Source labels** — live, mic is `Me` and system audio is `Others`; no diarization needed.
 - **Speaker diarization** — on the final pass, system audio is concatenated and run through FluidAudio's diarizer to relabel entries as `Speaker 1`, `Speaker 2`… by first appearance. Writes `speakers.json`.
-- **Mic echo attribution** — timed mic utterances are checked separately. A remote voice match is dropped when overlapping system speech contains the same words, or labeled with the remote speaker when the mic has the only copy. An enrolled self print (`meet speakers enroll-self`) protects your voice from relabeling. This pass runs when mic diarization did not split the channel.
-- **Mic-channel diarization** (`micDiarizationEnabled`, opt-in) — splits the mic channel itself into `Me` (self print) vs remote voices whenever it carries more than one voice, not just when sys found nobody. On speaker calls the leaked remote voice adopts the sys speaker's label it overlaps (by voiceprint first, then by time-overlap), mixed chunks get split at segment level, and new voices continue the `Speaker N` numbering — a physically present guest gets their own label. Record your own voice with `meet speakers enroll-self` before using mic diarization.
+- **Mic echo attribution** — timed mic utterances are checked separately on the capture clock, including across chunk boundaries. A remote voice match is dropped when overlapping system speech contains the same words, or labeled with the remote speaker when the mic has the only copy. An enrolled self print (`meet speakers enroll-self`) protects your voice from relabeling. This pass runs when mic diarization did not split the channel.
+- **Mic-channel diarization** (`micDiarizationEnabled`, opt-in) — separates `Me` (self print) and other voices in microphone audio. On speaker calls, Meet matches leaked voices to system speakers by voiceprint first and by overlapping speech on the capture clock second. This handles pauses and different chunk numbers across channels. A local guest receives a separate `Speaker N` label. Record your voice with `meet speakers enroll-self` before enabling.
 - **Speaker rename** — `meet rename <dir> "Speaker 1" "Женя"` patches the label across `transcript*.md`, `index.md`, and `speakers.json` (idempotent).
-- **Cross-session speaker registry** (opt-in, biometric) — stores voice embeddings; cosine-matches known voices across meetings so the same person is auto-labeled.
-- **Live speaker labels** (needs the registry) — during recording, each transcribed chunk gets a cheap on-device voiceprint (`AudioAnalysis embed`, ~0.3 s on the ANE) matched against the registry: named people appear under their name in the live transcript and notch panel, unnamed known voices as `Speaker N`. Read-only against the registry; the final pass stays authoritative.
+- **Cross-session speaker registry** (opt-in, biometric) — stores voice embeddings and matches known voices across meetings. Samples below the final match threshold create separate unnamed entries. Confirmed duplicates can be joined with `meet speakers merge`.
+- **Live speaker labels** (needs the registry) — during recording, each transcribed chunk gets an on-device voiceprint (`AudioAnalysis embed`, ~0.3 s on the ANE). A clear match at or above the configured threshold can show the person's name in the live transcript and notch panel. A near match below the threshold can reuse an anonymous `Speaker N` label. The live pass reads the registry and the final pass assigns the final labels.
 - **Talk-time statistics** — per-speaker duration & percentage, rendered as a `## Talk Time` footer on every finalized transcript.
 - **Speaker-name suggestions** — `meet speakers suggest <dir>` prints talk time, registry match confidence, and (for calendar-auto-started meetings) the attendee list against still-unnamed speakers, with copy-pasteable `meet rename` lines. Never renames on its own.
 - **Voice review & naming** — `meet speakers identify [id]` lists unnamed registry voices by total talk time with sampled utterances and near-identical duplicate candidates (cosine ≥ 0.65, `--dup-threshold`); `meet speakers review [id]` is the interactive loop — per voice it shows the three newest meetings with utterances and asks for a name (skip / more / quit); `meet speakers name <id> <name>` names a voice and backfills it across every past meeting that heard it; `meet speakers merge <keep> <drop>` collapses duplicate rows.
@@ -69,11 +69,11 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 <!-- FEATURES:finalization -->
 ## Finalization pipeline
 
-- **Final retranscription pass** — Whisper emits timestamped speech segments from each chunk. Diarization labels individual segments by overlap with speech intervals. Ambiguous speaker changes are labeled `Unknown`. With a current AudioCapture build, final timestamps follow the capture clock through pauses and capture restarts.
+- **Final retranscription pass** — Whisper emits timestamped speech segments from each chunk. Diarization labels segments by overlap with speech intervals and uses word timings when available to split a segment across a speaker change. Ambiguous speech is labeled `Unknown`. With a current AudioCapture build, final timestamps follow the capture clock through pauses and capture restarts.
 - **Silence gating** — when enabled, live transcription, final passes, and recovery keep a chunk when its RMS reaches the channel threshold or when five consecutive 20 ms frames reach it. This lets short replies through in otherwise quiet chunks.
-- **Live text fallback** — if the final model returns no text for a chunk with a live result, the transcript keeps the live text and the session keeps its audio for `meet finalize` to retry.
+- **Live text fallback** — Meet retains audio for `meet finalize` after an interrupted final transcription pass. If a chunk with draft text fails to decode or returns an empty result, Meet can keep the draft and audio for retry. A retry skips draft text for chunks already removed as echo and can still use a new decode.
 - **Sorted markdown rewrite** — entries interleaved by timestamp, `Me` / `Speaker N`, with the Talk Time footer.
-- **Background or foreground finalize** — `meet finalize <dir> --background` returns the terminal; progress via `meet status`.
+- **Background or foreground finalize** — foreground `meet finalize <dir>` exits with status `1` when the session needs another attempt. Use `--background` to return the terminal after launch and `meet status` to check progress.
 - **opencode index** (`opencodeIndexPass`, opt-in) — generates `index.md` (Summary / Decisions / Action Items). Fails open.
 <!-- /FEATURES:finalization -->
 
@@ -179,8 +179,9 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 | `diarizationAbPass` | `false` | Diarizer A/B (opt-in) |
 | `opencodeIndexPass` | `false` | `index.md` generation (opt-in) |
 | `speakerRegistryEnabled` | `false` | Cross-session registry (opt-in, biometric) |
+| `speakerMatchThreshold` | `0.75` | Minimum cosine for updating an existing voiceprint during finalization. Below this threshold, the voice gets a separate unnamed entry for review. |
 | `liveSpeakerLabels` | `true` | Live per-chunk speaker labels (needs the registry) |
-| `liveSpeakerMatchThreshold` | `0.7` | Live label match threshold |
+| `liveSpeakerMatchThreshold` | `0.7` | Minimum cosine for live registry identification. A near match can reuse an anonymous session label. |
 | `micEchoAttribution` | `true` | Mic echo attribution on finalize (no-headset "Me" mislabels) |
 | `micEchoMatchThreshold` | `0.7` | Mic echo attribution match threshold |
 | `attentionAlerts` | `true` | Live trigger-word alerts |

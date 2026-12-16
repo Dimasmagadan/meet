@@ -4,7 +4,6 @@ import { resolveAnalysisBin } from "./storage.js";
 import { applyQoS } from "./process-priority.js";
 import {
   AMBIGUITY_MARGIN,
-  CENTROID_ATTACH_PORCH,
   isValidEmbedding,
   loadRegistry,
   matchSelf,
@@ -31,8 +30,8 @@ const LIVE_BACKEND: SpeakerBackend = "diarizer-manager";
 
 // Below-threshold-but-close: a chunk scoring at least this against exactly
 // one identity borrows that identity's session number instead of minting a
-// new one (chunk quality fluctuates around the threshold). Same 0.65 and same
-// purpose as the registry's CENTROID_ATTACH_PORCH — one knob, not two.
+// new one (chunk quality fluctuates around the threshold).
+const SESSION_LABEL_MIN_SIMILARITY = 0.65;
 
 export interface LiveIdentification {
   speaker: string; // display label for the transcript entry
@@ -159,15 +158,13 @@ export class LiveSpeakerLabeler {
       return { speaker: this.assignNumber(this.identityKey(best)), matchedName: null, score: best.score, globalSpeakerId: best.globalId };
     }
 
-    // Below threshold but hugging exactly one identity: borrow its session
-    // number so labeling stays stable while chunk quality fluctuates around
-    // the threshold (mixed-speaker chunks usually score low and land here).
-    if (best && marginOk && best.score >= CENTROID_ATTACH_PORCH) {
+    // A close match can reuse its session number without exposing a registry identity.
+    if (best && marginOk && best.score >= SESSION_LABEL_MIN_SIMILARITY) {
       return {
-        speaker: best.name ?? this.assignNumber(this.identityKey(best)),
-        matchedName: best.name,
+        speaker: this.assignNumber(this.identityKey(best)),
+        matchedName: null,
         score: best.score,
-        globalSpeakerId: best.globalId,
+        globalSpeakerId: null,
       };
     }
 

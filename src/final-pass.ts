@@ -15,6 +15,7 @@ import {
 } from "./audio-metrics.js";
 import { filterEntries, type FinalChunkResult, type FilterConfig } from "./filters.js";
 import { chunkToTimestamp, compareRecordedEntries } from "./assembler.js";
+import { projectSpeechToCaptureTime, readCaptureTiming, type CaptureTiming } from "./capture-timing.js";
 import { makeDeadline, throttleHold, type PressureSensor } from "./system-monitor.js";
 import { MIC_OR_SYS_CHUNK_RE, sortChunkFilenames } from "./regex-utils.js";
 
@@ -104,11 +105,7 @@ export interface FinalPassResult {
   // they produce no markdown entry.
   completedKeys: Set<string>;
   emptyFallbackKeys: Set<string>;
-  // Keys of audible chunks whose transcription threw and had no live-text
-  // fallback — i.e. genuine failures, not silence. An empty-text result from a
-  // silent chunk is a successful silence verdict and must stay
-  // distinguishable from these, so finalization can preserve the WAV instead
-  // of deleting unrecoverable audio silently.
+  // WAV read or decoder failures, including chunks with usable fallback text.
   failedKeys: Set<string>;
   // Mic chunk indices whose RMS envelope correlated with the sys neighbourhood
   // (P2 correlation gate passed, regardless of echoFraction) — acoustic
@@ -125,6 +122,7 @@ export async function runFinalPass(
   liveEntries?: TranscriptEntry[],
   beforeChunk?: () => Promise<void>,
   sensor?: PressureSensor,
+  captureTiming?: CaptureTiming,
 ): Promise<FinalPassResult> {
   const finalModelPath = resolveModelPath(config, "final");
   const results: FinalChunkResult[] = [];
@@ -132,6 +130,14 @@ export async function runFinalPass(
   const emptyFallbackKeys = new Set<string>();
   const failedKeys = new Set<string>();
   const echoCorrelatedMicIndices = new Set<number>();
+  const liveByChunk = new Map<string, TranscriptEntry[]>();
+  for (const entry of liveEntries ?? []) {
+    if (!entry.text) continue;
+    const key = `${entry.source}-${String(entry.chunkIndex).padStart(3, "0")}`;
+    const entries = liveByChunk.get(key) ?? [];
+    entries.push(entry);
+    liveByChunk.set(key, entries);
+  }
 
   // Per-~100ms-frame RMS envelope, keyed by chunk index (P2). Frame arrays are
   // tiny (~300 floats per 30s chunk) — kept for the whole meeting, unlike the
@@ -177,10 +183,14 @@ export async function runFinalPass(
       return;
     }
 
-    const liveEntry = liveEntries?.find(
-      (entry) => entry.source === chunk.source && entry.chunkIndex === chunk.index
-    );
-    const fallbackText = liveEntry?.text ?? "";
+    const recoveredEntries = liveByChunk.get(key) ?? [];
+    const fallbackText = recoveredEntries.map(({ text }) => text).join(" ");
+    const fallbackSegments = recoveredEntries.flatMap((entry) => entry.chunkSpan
+      ? [{ ...entry.chunkSpan, text: entry.text, recoveredEntry: entry }]
+      : []);
+    const fallback = fallbackSegments.length === recoveredEntries.length && fallbackSegments.length > 0
+      ? { segments: fallbackSegments }
+      : { recoveredEntries };
 
     try {
       const result = await transcribeChunk(chunk.wavPath, config, chunk.index, chunk.source, {
@@ -194,10 +204,11 @@ export async function runFinalPass(
       else completedKeys.add(key);
 
       const durationMs = Math.min(chunk.samples.length / 16, session.chunkDurationSeconds * 1000);
-      const segments = result.segments?.map(({ fromMs, toMs, text }) => ({
+      const segments = result.segments?.map(({ fromMs, toMs, text, words }) => ({
         fromMs: Math.max(0, fromMs),
         toMs: Math.min(toMs, durationMs),
         text,
+        words: words?.every((word) => word.fromMs >= 0 && word.toMs <= durationMs) ? words : undefined,
       }));
       const hasTimedText = segments?.length && segments.every(({ fromMs, toMs }) => fromMs < toMs);
 
@@ -207,22 +218,18 @@ export async function runFinalPass(
         wav: chunk.wav,
         text: useFallback ? fallbackText : result.text,
         audible: chunk.audible,
-        segments: hasTimedText ? segments : undefined,
+        ...(useFallback ? fallback : { segments: hasTimedText ? segments : undefined }),
         rmsDb: chunk.metrics.rmsDb,
         peakDb: chunk.metrics.peakDb,
       });
     } catch {
-      // No live fallback and the chunk is audible: this is a failure, not a
-      // silence verdict — record it so the caller can preserve the WAV and
-      // warn instead of deleting unrecoverable audio silently.
-      if (!fallbackText) {
-        failedKeys.add(key);
-      }
+      failedKeys.add(key);
       results.push({
         source: chunk.source,
         index: chunk.index,
         wav: chunk.wav,
         text: fallbackText,
+        ...fallback,
         audible: chunk.audible,
         rmsDb: chunk.metrics.rmsDb,
         peakDb: chunk.metrics.peakDb,
@@ -268,24 +275,28 @@ export async function runFinalPass(
   };
 
   const droppedEcho: FinalChunkResult[] = [];
-  const filtered = filterEntries(results, filterConfig, droppedEcho);
+  const timing = captureTiming ?? await readCaptureTiming(session.sessionDir);
+  const filtered = filterEntries(results, filterConfig, droppedEcho,
+    (source, index, segment) => projectSpeechToCaptureTime(session, timing, source, index, segment));
   const droppedEchoKeys = new Set(
     droppedEcho.map((r) => `${r.source}-${String(r.index).padStart(3, "0")}`)
   );
 
   const entries = filtered.flatMap((result): TranscriptEntry[] => {
     if (!result.text) return [];
+    if (result.recoveredEntries) return result.recoveredEntries;
     const entry = {
       source: result.source,
       chunkIndex: result.index,
       timestamp: chunkToTimestamp(result.index, session.chunkDurationSeconds, session.startedAt),
       text: result.text,
     };
-    return result.segments?.map(({ fromMs, toMs, text }) => ({
+    return result.segments?.map(({ fromMs, toMs, text, words, recoveredEntry }) => recoveredEntry ?? ({
       ...entry,
       timestamp: chunkToTimestamp(result.index, session.chunkDurationSeconds, session.startedAt, fromMs),
       text,
       chunkSpan: { fromMs, toMs },
+      ...(words && { words }),
     })) ?? [entry];
   }).sort(compareRecordedEntries);
 

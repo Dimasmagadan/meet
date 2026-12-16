@@ -1,4 +1,5 @@
 import type { WhisperSegment } from "./whisper-segments.js";
+import type { TranscriptEntry } from "./types.js";
 
 export interface FinalChunkResult {
   source: "mic" | "sys";
@@ -8,7 +9,8 @@ export interface FinalChunkResult {
   rmsDb: number;
   peakDb: number;
   audible?: boolean;
-  segments?: WhisperSegment[];
+  segments?: Array<WhisperSegment & { recoveredEntry?: TranscriptEntry }>;
+  recoveredEntries?: TranscriptEntry[];
   // P2: echoFraction at the best-correlated lag against the sys neighbourhood,
   // set only when the correlation already cleared micEchoCorrelationThreshold
   // (final-pass.ts). Undefined means "not computed / not correlated enough".
@@ -112,13 +114,32 @@ export interface FilterConfig {
   micEchoFractionThreshold?: number;
 }
 
+export type SpeechProjection = (
+  source: "mic" | "sys", index: number, segment: WhisperSegment,
+) => WhisperSegment | undefined;
+
+export function timedEchoMatcher(
+  system: Map<number, WhisperSegment[]>,
+  project?: SpeechProjection,
+): (index: number, segment: WhisperSegment) => boolean {
+  if (!project) return (index, segment) => hasTimedSysCounterpart(segment, system.get(index) ?? []);
+
+  const timeline = [...system].flatMap(([index, segments]) =>
+    segments.flatMap((segment) => project("sys", index, segment) ?? []));
+  return (index, segment) => {
+    const mic = project("mic", index, segment);
+    return mic !== undefined && hasTimedSysCounterpart(mic, timeline);
+  };
+}
+
 const DEFAULT_COVERAGE_THRESHOLD = 0.75;
 const DEFAULT_ECHO_FRACTION_THRESHOLD = 0.9;
 
 export function filterEntries(
   results: FinalChunkResult[],
   config: FilterConfig,
-  droppedEcho?: FinalChunkResult[]
+  droppedEcho?: FinalChunkResult[],
+  project?: SpeechProjection,
 ): FinalChunkResult[] {
   const byIndex = new Map<number, FinalChunkResult[]>();
   for (const r of results) {
@@ -128,10 +149,13 @@ export function filterEntries(
   }
 
   const sysTokensByIndex = new Map<number, string[]>();
+  const sysSegmentsByIndex = new Map<number, WhisperSegment[]>();
   for (const [idx, chunks] of byIndex) {
     const sys = chunks.find((c) => c.source === "sys");
     if (sys && sys.text) sysTokensByIndex.set(idx, tokenize(sys.text));
+    if (sys?.segments) sysSegmentsByIndex.set(idx, sys.segments);
   }
+  const hasTimedEcho = timedEchoMatcher(sysSegmentsByIndex, project);
 
   const coverageThreshold = config.micEchoCoverageThreshold ?? DEFAULT_COVERAGE_THRESHOLD;
   const echoFractionThreshold = config.micEchoFractionThreshold ?? DEFAULT_ECHO_FRACTION_THRESHOLD;
@@ -161,7 +185,7 @@ export function filterEntries(
         droppedEcho?.push(mic);
       } else if (mic.segments) {
         const segments = mic.segments.filter((segment) => (
-          tokenize(segment.text).length < 3 || !hasTimedSysCounterpart(segment, sys?.segments ?? [])
+          tokenize(segment.text).length < 3 || !hasTimedEcho(idx, segment)
         ));
         if (segments.length > 0) {
           kept.push({ ...mic, text: segments.map((segment) => segment.text).join(" "), segments });

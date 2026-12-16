@@ -99,7 +99,7 @@ test("readAskMarker: returns null when file is absent (does not throw)", () => {
 // --- P2-5 (SPEC_SAFETY_NET_2026-10-31 §5.1): capture startup race ----------
 
 import { Recorder } from "./recorder.js";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdtempSync } from "node:fs";
 import type { Session, Config } from "./types.js";
@@ -387,47 +387,47 @@ test("extendCap on --max-duration 0 leaves the cap unlimited (P3 row 2)", async 
 
 // P2-5 third variant (SPEC_SAFETY_NET_2026-10-31 §5.1): a real capture binary
 // that exits immediately — the spawn-to-listener gap must still settle run().
-test("a real capture binary exiting at spawn settles run() (P2-5 fake-binary variant)", async () => {
-  const savedHome = process.env.HOME;
+test("a real capture binary exiting at spawn settles run() (P2-5 fake-binary variant)", () => {
   const tempHome = mkdtempSync(join(tmpdir(), "meet-recorder-home-"));
-  process.env.HOME = tempHome;
   const sessionDir = mkdtempSync(join(tmpdir(), "meet-recorder-fakebin-"));
   const meetingDir = mkdtempSync(join(tmpdir(), "meet-recorder-meeting-"));
-  const fakeBin = join(sessionDir, "fake-capture.sh");
-  writeFileSync(fakeBin, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-  const savedExit = process.exit;
-  const exitCalls: number[] = [];
-  (process as unknown as { exit: (code?: number) => void }).exit = (code?: number) => {
-    exitCalls.push(code ?? 0);
-  };
-  const t0 = Date.now();
-  let runPromise: Promise<{ startNextMeeting: boolean }> | null = null;
   try {
+    const fakeBin = join(sessionDir, "fake-capture.sh");
+    writeFileSync(fakeBin, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     const session = makeRecorderSession(sessionDir, meetingDir);
-    assert.equal(acquireActiveRecordingLock(session), true);
-    const config: Config = { ...DEFAULT_CONFIG, captureBin: fakeBin };
-    const recorder = new Recorder(session, config, {
-      silenceTimeout: 0,
-      maxDurationMinutes: 60,
-      noTextTimeoutMinutes: 10,
-      voiceProcessing: false,
-      headless: true,
-      captureBinPath: fakeBin,
-      spawnFinalizer: () => 12345,
+    // The parent can terminate a hung recorder without racing its shutdown.
+    const script = `
+      import assert from "node:assert/strict";
+      import { Recorder } from ${JSON.stringify(new URL("./recorder.js", import.meta.url).href)};
+      import { acquireActiveRecordingLock } from ${JSON.stringify(new URL("./locks.js", import.meta.url).href)};
+      import { DEFAULT_CONFIG } from ${JSON.stringify(new URL("./types.js", import.meta.url).href)};
+      const session = JSON.parse(process.argv[1]);
+      const fakeBin = process.argv[2];
+      assert.equal(acquireActiveRecordingLock(session), true);
+      const recorder = new Recorder(session, { ...DEFAULT_CONFIG, captureBin: fakeBin }, {
+        silenceTimeout: 0,
+        maxDurationMinutes: 60,
+        noTextTimeoutMinutes: 10,
+        voiceProcessing: false,
+        headless: true,
+        captureBinPath: fakeBin,
+        spawnFinalizer: () => 12345,
+      });
+      const exitCalls = [];
+      process.exit = (code) => exitCalls.push(code);
+      assert.deepEqual(await recorder.run(), { startNextMeeting: false });
+      assert.deepEqual(exitCalls, [0]);
+    `;
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", script, JSON.stringify(session), fakeBin], {
+      env: { ...process.env, HOME: tempHome },
+      encoding: "utf-8",
+      timeout: 15_000,
+      killSignal: "SIGKILL",
     });
-    runPromise = recorder.run();
-    const lockPath = join(tempHome, ".meet", "sessions", "active-recording.lock");
-    await awaitCondition(() => !existsSync(lockPath), 2000);
-    await awaitCondition(() => exitCalls.length > 0, 2000);
-    assert.equal(exitCalls[0], 0);
-    assert.ok(Date.now() - t0 < 5000, "run must settle promptly after the fake capture dies");
-    await runPromise;
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stdout + child.stderr);
+    assert.equal(existsSync(join(tempHome, ".meet", "sessions", "active-recording.lock")), false);
   } finally {
-    // Same cleanup-abandoned-instance race the harness fixed
-    // (CI_LINUX_FINDINGS §4): drain the run before deleting its dirs.
-    if (runPromise) await runPromise.catch(() => {});
-    process.env.HOME = savedHome;
-    (process as unknown as { exit: (code?: number) => never }).exit = savedExit;
     rmSync(sessionDir, { recursive: true, force: true });
     rmSync(meetingDir, { recursive: true, force: true });
     rmSync(tempHome, { recursive: true, force: true });

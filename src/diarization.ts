@@ -2,7 +2,8 @@ import { execFile } from "node:child_process";
 import { createReadStream, createWriteStream } from "node:fs";
 import { readdir, rename, unlink, open } from "node:fs/promises";
 import { join } from "node:path";
-import type { Config, TranscriptEntry } from "./types.js";
+import type { Config, Session, TranscriptEntry } from "./types.js";
+import { captureTimeSlices, type CaptureTiming } from "./capture-timing.js";
 import { resolveAnalysisBin } from "./storage.js";
 import { makeWavHeader } from "./audio-metrics.js";
 import { applyQoS } from "./process-priority.js";
@@ -235,22 +236,26 @@ function assignSpeakersCore(
   source: "mic" | "sys",
   resolveLabel: (rawSpeaker: string) => string | undefined,
 ): TranscriptEntry[] {
-  return entries.map((entry) => {
-    if (entry.source !== source) return entry;
+  return entries.flatMap((entry) => {
+    if (entry.source !== source) return [entry];
     const chunkRange = offsets.get(entry.chunkIndex);
-    if (!chunkRange) return entry;
+    if (!chunkRange) return [entry];
 
     const start = entry.chunkSpan ? chunkRange.start + entry.chunkSpan.fromMs / 1000 : chunkRange.start;
     const end = entry.chunkSpan ? Math.min(chunkRange.start + entry.chunkSpan.toMs / 1000, chunkRange.end) : chunkRange.end;
     const duration = end - start;
-    if (duration <= 0) return entry;
+    if (duration <= 0) return [entry];
 
-    const overlapBySpeaker = new Map<string, number>();
-    for (const seg of segments) {
-      const overlap = Math.min(end, seg.end) - Math.max(start, seg.start);
-      if (overlap <= 0) continue;
-      overlapBySpeaker.set(seg.speaker, (overlapBySpeaker.get(seg.speaker) ?? 0) + overlap);
-    }
+    const intersecting = segments.filter((seg) => seg.start < end && seg.end > start);
+    const scoreOverlap = (from: number, to: number): Map<string, number> => {
+      const coverage = new Map<string, number>();
+      for (const seg of intersecting) {
+        const overlap = Math.min(to, seg.end) - Math.max(from, seg.start);
+        if (overlap > 0) coverage.set(seg.speaker, (coverage.get(seg.speaker) ?? 0) + overlap);
+      }
+      return coverage;
+    };
+    const overlapBySpeaker = scoreOverlap(start, end);
 
     let bestSpeaker: string | null = null;
     let bestOverlap = 0;
@@ -261,16 +266,37 @@ function assignSpeakersCore(
       }
     }
 
-    if (entry.chunkSpan && bestSpeaker && overlapBySpeaker.size > 1) {
-      const competing = [...overlapBySpeaker].some(([speaker, overlap]) => speaker !== bestSpeaker && overlap >= duration / 2);
-      if (bestOverlap <= duration / 2 || competing) return { ...entry, speaker: "Unknown" };
+    if (entry.chunkSpan && overlapBySpeaker.size > 1) {
+      const { words, ...parent } = entry;
+      const turns: TranscriptEntry[] = [];
+      const labels = new Set<string>();
+      for (const { fromMs, toMs, text } of words ?? []) {
+        const wordStart = chunkRange.start + fromMs / 1000;
+        const wordEnd = chunkRange.start + toMs / 1000;
+        const coverage = scoreOverlap(wordStart, wordEnd);
+        let speaker = "Unknown";
+        if (coverage.size === 1) {
+          for (const [raw, overlap] of coverage) {
+            if (overlap >= (wordEnd - wordStart) * minOverlapRatio) speaker = resolveLabel(raw) ?? "Unknown";
+          }
+        }
+        if (speaker !== "Unknown") labels.add(speaker);
+        const previous = turns.at(-1);
+        if (previous?.speaker === speaker && previous.chunkSpan) {
+          previous.text += " " + text;
+          previous.chunkSpan.toMs = toMs;
+        } else {
+          turns.push({ ...parent, speaker, text, chunkSpan: { fromMs, toMs } });
+        }
+      }
+      return labels.size > 1 ? turns : [{ ...entry, speaker: "Unknown" }];
     }
     if (!bestSpeaker || bestOverlap / duration < minOverlapRatio) {
-      return entry.chunkSpan && source === "mic" ? { ...entry, speaker: "Unknown" } : entry;
+      return [entry.chunkSpan && source === "mic" ? { ...entry, speaker: "Unknown" } : entry];
     }
 
     const label = resolveLabel(bestSpeaker);
-    return label ? { ...entry, speaker: label } : entry;
+    return [label ? { ...entry, speaker: label } : entry];
   });
 }
 
@@ -357,10 +383,11 @@ export interface MicClusterMergeInput {
   // Raw cluster id -> centroid embedding (from the same diarizer run).
   embeddings: Record<string, number[]>;
   // Chunk position maps of both channels, same timeline conventions as
-  // concatChunksImpl. The mic segments live on the mic timeline; sys segments
-  // on the sys timeline — same-index chunks bridge the two.
+  // concatChunksImpl. Each channel's PCM timeline is mapped to capture time.
   micOffsets: Map<number, ChunkOffset>;
   sysOffsets: Map<number, ChunkOffset>;
+  session: Pick<Session, "startedAt" | "chunkDurationSeconds">;
+  captureTiming: CaptureTiming;
   // Sys-channel diarization result, canonical "Speaker N" labels.
   sysSegments: DiarSegment[];
   // Canonical sys label -> clean centroid (sys diarization embeddings).
@@ -392,7 +419,7 @@ export interface MicClusterMergeResult {
 //   2. voiceprint adoption — cosine to a sys label's clean centroid above
 //      `voiceThreshold` with a clear margin over the runner-up.
 //   3. time-overlap adoption — the cluster speaks almost exclusively while
-//      one sys speaker's segments play (bridged through same-index chunks).
+//      one sys speaker's segments play on the capture clock.
 //      This is the deterministic signal for bleed: the sys audio is exactly
 //      what the speakers played, so a non-self voice audible on the mic only
 //      during that playback is that speaker leaking in.
@@ -403,7 +430,7 @@ export interface MicClusterMergeResult {
 // non-self cluster gets a fresh number from 1 — the pre-merge (sys-dead)
 // numbering, so this one function covers both gating cases.
 export function mergeMicClustersWithSys(input: MicClusterMergeInput): MicClusterMergeResult {
-  const { segments, embeddings, micOffsets, sysOffsets, sysSegments, sysCentroids, selfRawIds, voiceThreshold } = input;
+  const { segments, embeddings, micOffsets, sysOffsets, session, captureTiming, sysSegments, sysCentroids, selfRawIds, voiceThreshold } = input;
   const overlapThreshold = input.overlapThreshold ?? MIC_SYS_OVERLAP_ADOPT;
 
   const firstAppearance = new Map<string, number>();
@@ -424,12 +451,7 @@ export function mergeMicClustersWithSys(input: MicClusterMergeInput): MicCluster
     segmentsByRaw.set(seg.speaker, list);
   }
 
-  const sysSegmentsByLabel = new Map<string, DiarSegment[]>();
-  for (const seg of sysSegments) {
-    const list = sysSegmentsByLabel.get(seg.speaker) ?? [];
-    list.push(seg);
-    sysSegmentsByLabel.set(seg.speaker, list);
-  }
+  const sysTimeline = projectDiarizationToCaptureTime(sysSegments, sysOffsets, session, captureTiming, "sys");
 
   const labelByRaw = new Map<string, string>();
   const adoptedLabels = new Set<string>();
@@ -461,18 +483,13 @@ export function mergeMicClustersWithSys(input: MicClusterMergeInput): MicCluster
     // 3. Time-overlap adoption: speak-along-bleed lands almost entirely
     // inside the sys speaker's playback window.
     const clusterSegments = segmentsByRaw.get(rawId) ?? [];
-    let total = 0;
+    const total = clusterSegments.reduce((sum, seg) => sum + Math.max(0, seg.end - seg.start), 0);
     const overlapByLabel = new Map<string, number>();
-    for (const seg of clusterSegments) {
-      total += Math.max(0, seg.end - seg.start);
-      const sysWindow = bridgeMicSegmentToSys(seg, micOffsets, sysOffsets);
-      if (!sysWindow) continue;
-      for (const [label, sysSegs] of sysSegmentsByLabel) {
-        for (const sysSeg of sysSegs) {
-          const overlap = Math.min(sysWindow.end, sysSeg.end) - Math.max(sysWindow.start, sysSeg.start);
-          if (overlap <= 0) continue;
-          overlapByLabel.set(label, (overlapByLabel.get(label) ?? 0) + overlap);
-        }
+    const micTimeline = projectDiarizationToCaptureTime(clusterSegments, micOffsets, session, captureTiming, "mic");
+    for (const mic of micTimeline) {
+      for (const sys of sysTimeline) {
+        const overlap = Math.min(mic.end, sys.end) - Math.max(mic.start, sys.start);
+        if (overlap > 0) overlapByLabel.set(sys.speaker, (overlapByLabel.get(sys.speaker) ?? 0) + overlap);
       }
     }
     if (total > 0 && overlapByLabel.size > 0) {
@@ -502,23 +519,20 @@ export function mergeMicClustersWithSys(input: MicClusterMergeInput): MicCluster
   return { labelByRaw, adoptedLabels, freshLabels };
 }
 
-// Maps a mic-timeline segment to the sys-timeline window covering the same
-// wall-clock span, via the sys offsets of the mic chunk indices it touches.
-// Missing indices on either side are skipped (concatChunksImpl's same rule);
-// no sys chunk at all in range -> null (no overlap evidence).
-function bridgeMicSegmentToSys(
-  seg: DiarSegment,
-  micOffsets: Map<number, ChunkOffset>,
-  sysOffsets: Map<number, ChunkOffset>,
-): { start: number; end: number } | null {
-  let start = Infinity;
-  let end = -Infinity;
-  for (const [index, range] of micOffsets) {
-    if (Math.min(range.end, seg.end) - Math.max(range.start, seg.start) <= 0) continue;
-    const sysRange = sysOffsets.get(index);
-    if (!sysRange) continue;
-    start = Math.min(start, sysRange.start);
-    end = Math.max(end, sysRange.end);
-  }
-  return end > start ? { start, end } : null;
+function projectDiarizationToCaptureTime(
+  segments: DiarSegment[],
+  offsets: Map<number, ChunkOffset>,
+  session: MicClusterMergeInput["session"],
+  timing: CaptureTiming,
+  source: "mic" | "sys",
+): DiarSegment[] {
+  const origin = Date.parse(session.startedAt);
+  const chunks = [...offsets];
+  return segments.flatMap((seg) => chunks.flatMap(([index, range]) => {
+    const from = (Math.max(seg.start, range.start) - range.start) * 1000;
+    const to = (Math.min(seg.end, range.end) - range.start) * 1000;
+    return captureTimeSlices(session, timing, source, index, from, to).map(({ fromMs, toMs, startMs }) => ({
+      speaker: seg.speaker, start: (startMs - origin) / 1000, end: (startMs - origin + toMs - fromMs) / 1000,
+    }));
+  }));
 }

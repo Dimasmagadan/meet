@@ -170,7 +170,7 @@ export interface WhisperArgsOptions {
   modelPath: string;
   inputPath: string;
   outputBase: string;
-  format: "txt" | "json";
+  format: "txt" | "json" | "json-full";
   pass: "live" | "final";
   noTimestamps?: boolean;
   attendees?: string[];
@@ -182,7 +182,7 @@ export function buildWhisperArgs(config: Config, opts: WhisperArgsOptions): stri
     "-m", opts.modelPath,
     "-l", config.language,
     "-f", opts.inputPath,
-    opts.format === "json" ? "-oj" : "-otxt",
+    opts.format === "txt" ? "-otxt" : opts.format === "json-full" ? "-ojf" : "-oj",
     "-of", opts.outputBase,
     "--suppress-nst",
     "-sow",
@@ -278,7 +278,7 @@ export async function transcribeChunk(
     modelPath,
     inputPath: transcribePath,
     outputBase: baseName,
-    format: isFinal ? "json" : "txt",
+    format: isFinal ? "json-full" : "txt",
     pass: options?.pass ?? "live",
     noTimestamps: !isFinal,
     attendees: options?.attendees,
@@ -328,7 +328,10 @@ export async function transcribeChunk(
         const data = JSON.parse(raw);
         if (!Array.isArray(data?.transcription)) throw new Error("missing transcription array");
         const decoded = parseWhisperJson(data);
-        const segments = decoded.map((segment) => ({ ...segment, text: clean(segment.text) }))
+        const segments = decoded.map(({ words, ...segment }) => {
+          const text = clean(segment.text);
+          return { ...segment, text, words: text === segment.text ? words : undefined };
+        })
           .filter((segment) => segment.text);
         resolve({
           chunkIndex, source, metrics, segments,

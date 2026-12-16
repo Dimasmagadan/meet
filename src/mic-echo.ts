@@ -14,7 +14,8 @@ import {
   type SpeakerBackend,
   type SpeakerRegistry,
 } from "./speaker-registry.js";
-import { coverageRatio, hasTimedSysCounterpart, isDuplicate, tokenize } from "./filters.js";
+import { coverageRatio, isDuplicate, timedEchoMatcher, tokenize } from "./filters.js";
+import { projectSpeechToCaptureTime, readCaptureTiming, type CaptureTiming } from "./capture-timing.js";
 import { analyzeWavFileWithSamples, makeWavHeader } from "./audio-metrics.js";
 import type { WhisperSegment } from "./whisper-segments.js";
 
@@ -168,6 +169,7 @@ export async function runMicEchoAttributionStep(
   // them excluded, or a loud dropped chunk gets a "Me" span from its RMS
   // record alone. Add chunks here when this pass drops all of their entries.
   droppedEchoKeys: Set<string> = new Set(),
+  captureTiming?: CaptureTiming,
 ): Promise<MicEchoAttributionOutcome> {
   const none: MicEchoAttributionOutcome = { entries, micSegments: [], relabeled: 0, dropped: 0, attributedKeys: new Set() };
 
@@ -243,10 +245,13 @@ export async function runMicEchoAttributionStep(
   }
   if (attributed.size === 0) return none;
 
+  const timing = captureTiming ?? await readCaptureTiming(session.sessionDir);
+  const hasTimedEcho = timedEchoMatcher(sysSegmentsByIndex,
+    (source, index, segment) => projectSpeechToCaptureTime(session, timing, source, index, segment));
   const drops = new Set<TranscriptEntry>();
   for (const entry of attributed.keys()) {
     const covered = entry.chunkSpan
-      ? hasTimedSysCounterpart({ ...entry.chunkSpan, text: entry.text }, sysSegmentsByIndex.get(entry.chunkIndex) ?? [])
+      ? hasTimedEcho(entry.chunkIndex, { ...entry.chunkSpan, text: entry.text })
       : hasSysCounterpart(entry.text, entry.chunkIndex, sysTextByIndex, config.micEchoCoverageThreshold);
     if (covered) drops.add(entry);
   }
