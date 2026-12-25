@@ -5,8 +5,9 @@
 <dict>
   <key>CFBundleName</key><string>Meet</string>
   <key>CFBundleIdentifier</key><string>com.dimasmagadan.meet.menubar</string>
-  <key>CFBundleVersion</key><string>2</string>
-  <key>CFBundleShortVersionString</key><string>1.1.0</string>
+  <!-- Overwritten from package.json by scripts/build-app.sh on every build. -->
+  <key>CFBundleVersion</key><string>1.4.0</string>
+  <key>CFBundleShortVersionString</key><string>1.4.0</string>
   <key>CFBundleExecutable</key><string>MeetMenuBar</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>14.2</string>

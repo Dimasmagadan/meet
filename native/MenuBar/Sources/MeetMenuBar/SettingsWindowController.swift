@@ -16,6 +16,9 @@ final class SettingsWindowController: NSWindowController {
     private let matchThresholdField = NSTextField(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
     private let liveModelPopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 220, height: 26))
     private let finalModelPopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 220, height: 26))
+    // Pinned under the scroll view: a footer inside the stack only shows up
+    // after scrolling to the end of the settings.
+    private let versionLabel = NSTextField(labelWithString: "Meet \(AppVersion.display)")
 
     private var config: [String: Any] = [:]
 
@@ -156,15 +159,21 @@ final class SettingsWindowController: NSWindowController {
         scrollView.documentView = mainStack
 
         contentView.addSubview(scrollView)
+        versionLabel.font = .systemFont(ofSize: 11)
+        versionLabel.textColor = .secondaryLabelColor
+        versionLabel.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(versionLabel)
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: contentView.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: versionLabel.topAnchor, constant: -4),
             mainStack.topAnchor.constraint(equalTo: scrollView.topAnchor),
             mainStack.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor),
             mainStack.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor),
             mainStack.widthAnchor.constraint(equalTo: scrollView.widthAnchor),
+            versionLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
+            versionLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -12),
         ])
     }
 

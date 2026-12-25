@@ -59,10 +59,11 @@ meet start "Title"
 │   └── Logger.swift            — structured JSON logging
 └── native/MenuBar/         — Swift menu-bar .app (SPEC_MENUBAR_UI_2026-07-30; macOS floor is 14.2 — LSMinimumSystemVersion — because the system-audio process tap requires 14.2): spawns `meet start --headless`, controls via SIGINT/SIGUSR1/SIGUSR2/SIGWINCH; ad-hoc signed, Dock-less, optional launch-at-login
     ├── main.swift              — NSApplication; setActivationPolicy(.accessory) (no Dock icon)
-    ├── AppDelegate.swift       — status item + menu (start/pause/stop/extend, Launch-at-Login, Auto-Record Calendar Calls toggle + live "Next: … in Nm" line), silent start (no post-start popup — naming via "Rename Meeting…" or the tag windows' title field), TCC preflight before spawn
+    ├── AppDelegate.swift       — status item + menu (start/pause/stop/extend, Launch-at-Login, Auto-Record Calendar Calls toggle + live "Next: … in Nm" line), silent start (no post-start popup — naming via "Rename Meeting…" or the tag windows' title field), TCC preflight before spawn; last menu line is a disabled `Version <AppVersion.display>`
     ├── RecordingController.swift — headless meet spawn + POSIX signal control + attach-to-existing-session; `start(title:maxDurationMinutes:attendees:)` — manual Start omits both (CLI defaults apply), calendar auto-start passes both; `note(text:createdAt:)` drops a NoteMarker for the panel (no CLI spawn — the marker is written in-process)
     ├── NoteMarker.swift       — one `note-request-<uuid>.json` per in-call note ({id, text, createdAt}; ISO-8601 with fractional seconds), written atomically into the session dir for recorder.ts → notes.ts to flush
     ├── RunnerResolver.swift    — shells out to `meet bin-path` (PATH augmented with /opt/homebrew/bin,/usr/local/bin) → cached Runner{node,[main.js]}
+    ├── AppVersion.swift        — `AppVersion.display`: the bundle's CFBundleShortVersionString ("dev" outside a bundle); build-app.sh stamps it from package.json so the app and `meet --version` cannot disagree
     ├── PermissionController.swift — TCC baseline: ensureMic() gated synchronously; no screen/system-audio preflight (SPEC_TCC_SCREEN_REPROMPT_2026-07-31 §6 — Core Audio process taps have no public preflight API; AudioCapture raises the "System Audio Recording Only" prompt itself as the responsible process), openPrivacySettings() deep-link
     ├── LoginItemController.swift — SMAppService.mainApp launch-at-login wrapper (macOS 13+)
     ├── SessionMonitor.swift    — polls active-recording.lock every 5s → attaches to CLI-started sessions
@@ -73,7 +74,7 @@ meet start "Title"
     ├── CalendarAutoStartController.swift — SPEC_CALENDAR_AUTOSTART_2026-08-04: EKEventStore poll (20s Timer, dedicated fetch queue), permission split (Calendar requested at toggle-enable, mic checked synchronously at auto-start — never prompts from a timer callback), sleep/wake + `.EKEventStoreChanged` observers, occurrence-key dedup (per-occurrence, not per-series — the original bug), deterministic overlap resolution (no blocking alert), non-self attendees → `RecordingController.start(attendees:)`
     ├── CalendarMatch.swift     — pure logic behind the controller, no EventKit/AppKit imports so it's directly unit-testable: `hasCallLink()`, `isLive()` (lateness gate), `occurrenceKey()`, `capMinutes()` (back-to-back grace trimming, never 0), `rankCandidates()`; `selfCheck()` run via `MeetMenuBar --self-test-calendar`
     ├── Info.plist              — LSUIElement, NSMicrophoneUsageDescription, bundle id com.dimasmagadan.meet.menubar (NSScreenCaptureDescription dropped — not a real TCC key), NSAudioCaptureUsageDescription (system-audio process tap), NSCalendarsUsageDescription + NSCalendarsFullAccessUsageDescription (macOS 13/14+ split)
-    └── scripts/build-app.sh    — swift build → assemble Meet.app → ad-hoc codesign (-s -)
+    └── scripts/build-app.sh    — swift build → assemble Meet.app → stamp package.json's `version` into Info.plist (CFBundleShortVersionString + CFBundleVersion) → codesign (stable "Meet Self-Signed" identity when present, else ad-hoc -s -)
 ```
 
 ## Build & Run
