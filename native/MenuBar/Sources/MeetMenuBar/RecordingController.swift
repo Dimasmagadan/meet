@@ -206,6 +206,17 @@ class RecordingController {
         return proc.terminationStatus == 0
     }
 
+    // Mirrors ask(question:) minus the CLI spawn — the panel drops the marker
+    // itself (NoteMarker.swift), so no node cold start sits on the main thread.
+    // The live Recorder turns it into notes.md on its next status tick
+    // (recorder.ts:applyPendingNotes).
+    @discardableResult
+    func note(text: String, createdAt: Date) -> Bool {
+        guard state == .recording || state == .paused else { return false }
+        guard let sessionDir = currentSessionDir() else { return false }
+        return NoteMarker.write(sessionDir: sessionDir, text: text, createdAt: createdAt) != nil
+    }
+
     // Synchronous `meet tags` spawn (Node cold start, same cost as setTags) — called only
     // when a tag-picker dialog is about to open, not on a hot path.
     func fetchAvailableTags() -> [String] {

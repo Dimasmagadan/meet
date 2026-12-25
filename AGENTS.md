@@ -17,6 +17,7 @@ meet start "Title"
 ├── src/assembler.ts         — incremental appendEntry + final rewriteMarkdown, makeHeader
 ├── src/import.ts            — ffmpeg conversion, whisper-cli JSON parsing, batch file transcription
 ├── src/entries-store.ts     — append-only entries.jsonl for crash-safe transcript persistence
+├── src/notes.ts             — in-call notes: `flushNoteMarkers` turns the notch panel's `note-request-*.json` markers (session dir) into `notes.md` in the meeting folder — `**[HH:MM:SS]** text` on the click's wall clock (matches the capture-clock transcript), one marker per note so two saves in one tick can't collide; called from the Recorder's status tick and `stopRecording` (sync, ahead of applyPendingRetitle's folder rename)
 ├── src/storage.ts           — loadConfig, getOutputDir/getOutputPath, atomic writes, stale detection
 ├── src/finalize.ts          — background/foreground session finalization with progress tracking
 ├── src/final-pass.ts        — high-quality retranscription pass, echo/duplicate filtering
@@ -59,12 +60,13 @@ meet start "Title"
 └── native/MenuBar/         — Swift menu-bar .app (SPEC_MENUBAR_UI_2026-07-30; macOS floor is 14.2 — LSMinimumSystemVersion — because the system-audio process tap requires 14.2): spawns `meet start --headless`, controls via SIGINT/SIGUSR1/SIGUSR2/SIGWINCH; ad-hoc signed, Dock-less, optional launch-at-login
     ├── main.swift              — NSApplication; setActivationPolicy(.accessory) (no Dock icon)
     ├── AppDelegate.swift       — status item + menu (start/pause/stop/extend, Launch-at-Login, Auto-Record Calendar Calls toggle + live "Next: … in Nm" line), silent start (no post-start popup — naming via "Rename Meeting…" or the tag windows' title field), TCC preflight before spawn
-    ├── RecordingController.swift — headless meet spawn + POSIX signal control + attach-to-existing-session; `start(title:maxDurationMinutes:attendees:)` — manual Start omits both (CLI defaults apply), calendar auto-start passes both
+    ├── RecordingController.swift — headless meet spawn + POSIX signal control + attach-to-existing-session; `start(title:maxDurationMinutes:attendees:)` — manual Start omits both (CLI defaults apply), calendar auto-start passes both; `note(text:createdAt:)` drops a NoteMarker for the panel (no CLI spawn — the marker is written in-process)
+    ├── NoteMarker.swift       — one `note-request-<uuid>.json` per in-call note ({id, text, createdAt}; ISO-8601 with fractional seconds), written atomically into the session dir for recorder.ts → notes.ts to flush
     ├── RunnerResolver.swift    — shells out to `meet bin-path` (PATH augmented with /opt/homebrew/bin,/usr/local/bin) → cached Runner{node,[main.js]}
     ├── PermissionController.swift — TCC baseline: ensureMic() gated synchronously; no screen/system-audio preflight (SPEC_TCC_SCREEN_REPROMPT_2026-07-31 §6 — Core Audio process taps have no public preflight API; AudioCapture raises the "System Audio Recording Only" prompt itself as the responsible process), openPrivacySettings() deep-link
     ├── LoginItemController.swift — SMAppService.mainApp launch-at-login wrapper (macOS 13+)
     ├── SessionMonitor.swift    — polls active-recording.lock every 5s → attaches to CLI-started sessions
-    ├── NotchPanelController.swift — SPEC_NOTCH_TRANSCRIPT_PANEL_2026-08-03 + SPEC_NOTCH_TABS_2026-08-12: single `KeyPanel` (canBecomeKey=true subclass) anchored at physical notch rect, grows on hover to show a scrollable tail of the active recording's transcript.md (polled while revealed); Ask AI mode (`meet ask` marker round trip) forces bigFrame, reuses the text view for the answer, suppresses hover-hide while typing; armed only while recording/paused
+    ├── NotchPanelController.swift — SPEC_NOTCH_TRANSCRIPT_PANEL_2026-08-03 + SPEC_NOTCH_TABS_2026-08-12: single `KeyPanel` (canBecomeKey=true subclass) anchored at physical notch rect, grows on hover to show a scrollable tail of the active recording's transcript.md (polled while revealed); Ask AI mode (`meet ask` marker round trip) forces bigFrame, reuses the text view for the answer, suppresses hover-hide while typing; armed only while recording/paused; Note mode: «Заметка» button (fifth top-row slot — hover width 490pt fits it) opens a multi-line composer under the still-live transcript (`NoteTextView`: ⌘Enter saves, Esc cancels, hint caption shows the click time), a non-empty draft suppresses hover-hide, and a draft still open when the recording stops stays up for manual copy until cancelled (self-tests: `--self-test-notch` pure, `--self-test-notch-views` manual/offscreen)
     ├── ActiveLock.swift        — shared reader for `~/.meet/sessions/active-recording.lock` JSON; collapsed from hand-rolled copies in NotchPanelController/RecordingController/SessionMonitor
     ├── SettingsWindowController.swift — programmatic settings window (no nib): curated toggles over config.json; Live Model + Final Model popups list `~/.meet/models/*.bin` (alias label, current selected, custom-path fallback), Save writes liveModelPath/finalModelPath — picked up by the pipeline per chunk
     ├── ConfigStore.swift       — atomic read/modify/write over `~/.meet/config.json` (raw [String: Any] round-trip so keys the window doesn't expose survive a save)
@@ -132,6 +134,22 @@ Transcript is written incrementally during recording (append per chunk), then fu
 ```
 
 On the final pass, "Others" entries are diarized and renumbered to "Speaker 1", "Speaker 2", ... (see `diarization.ts`), and a `## Talk Time` footer is appended (see `talk-time.ts`). `meet rename` can then attach a real name to a `Speaker N` id (see `speaker-rename.ts`).
+
+### In-call Notes
+
+The menu bar's notch panel has a «Заметка» button (see `NotchPanelController.swift`). Each note is appended to `notes.md` in the meeting folder, created on the first note:
+
+```markdown
+# Заметки — 13.05.2026 14:30
+
+**[14:32:10]** Попросить доступ к репозиторию
+**[14:41:05]** Дедлайн — пятница
+  уточнить у Антона
+```
+
+- The stamp is the wall clock of the button click, not of the save — the same clock the finalized transcript uses (`capture-timing.ts`), so a note lines up with the transcript around it. After a Pause the *live* transcript runs on the nominal chunk clock and can read earlier.
+- Continuation lines are indented two spaces (never four: markdown code block). No title in the header — "Rename Meeting…" moves the folder mid-call.
+- Only the live Recorder writes the file (`recorder.ts:applyPendingNotes`, on the 5s status tick and once more in `stopRecording`, so a note saved right before Stop still lands). The panel itself only drops a marker next to `session.json`.
 
 ### File Import
 

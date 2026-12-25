@@ -2,14 +2,17 @@ import Cocoa
 
 // Single hover-revealed panel anchored at the physical notch. See
 // specs/SPEC_NOTCH_TRANSCRIPT_PANEL_2026-08-03.md (base) and
-// specs/SPEC_NOTCH_TABS_2026-08-12.md (Ask AI mode). The window's collapsed
+// specs/SPEC_NOTCH_TABS_2026-08-12.md (Ask AI mode). Note mode adds a
+// multi-line composer under the still-live transcript. The window's collapsed
 // frame *is* the notch rect (a physical cutout, so a window there is
 // invisible by definition) — hovering it grows the same window downward.
 final class NotchPanelController: NSObject, NSMenuDelegate {
     static let maxLines = 4
     static let placeholder = "Ждём данные…"
 
-    private static let panelWidth: CGFloat = 400
+    // Fits the five-button row: 5 × 80pt + four 8pt gaps + a right and a left
+    // margin (see buttonFrame(for:slot:)).
+    private static let panelWidth: CGFloat = 490
     private static let expandedHeight: CGFloat = 160
     // ~60 reading columns at 14pt, not a measured character count.
     private static let bigWidth: CGFloat = 620
@@ -40,9 +43,22 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
     private static let askPlaceholder = "Спросите что-нибудь о встрече…"
     private static let askWaiting = "Ждём ответ…"
 
+    // Note composer, stacked bottom-up as button row, editor, hint caption
+    // (noteComposerFrames). noteBottomInset is what it reserves under the
+    // transcript scroll view in .note mode.
+    private static let noteMargin: CGFloat = 10
+    private static let noteButtonHeight: CGFloat = 24
+    private static let noteSaveWidth: CGFloat = 96
+    private static let noteCancelWidth: CGFloat = 84
+    private static let noteEditorHeight: CGFloat = 72
+    private static let noteCaptionHeight: CGFloat = 15
+    private static let noteBottomInset: CGFloat = 6 + noteButtonHeight + 6 + noteEditorHeight + 4 + noteCaptionHeight + 6
+    private static let notePlaceholder = "О чём заметка?"
+
     enum Mode {
         case transcript
         case askAI
+        case note
     }
 
     private var panel: NSPanel?
@@ -54,6 +70,12 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
     private var askSubmitButton: NSButton?
     private var copyButton: NSButton?
     private var autoScrollButton: NSButton?
+    private var noteButton: NSButton?
+    private var noteScrollView: NSScrollView?
+    private var noteEditor: NoteTextView?
+    private var noteCaption: NSTextField?
+    private var noteSaveButton: NSButton?
+    private var noteCancelButton: NSButton?
     private var collapsedFrame: NSRect = .zero
     private var expandedFrame: NSRect = .zero
     private var bigFrame: NSRect = .zero
@@ -72,10 +94,16 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
     private var askInFlight = false
     private var lastAnswer: String?
     private var askTicks = 0
+    // Wall clock of the "Заметка" click while the composer is open — the
+    // note is anchored to it, not to the (possibly minutes later) save.
+    private var noteCreatedAt: Date?
 
     // Wired by AppDelegate — calls RecordingController.ask(question:), which spawns
     // `meet ask` synchronously. The panel itself stays a lock-file/marker reader.
     var onAsk: ((String) -> Bool)?
+    // Wired by AppDelegate — calls RecordingController.note(text:createdAt:),
+    // which drops a marker for the live Recorder to write into notes.md.
+    var onNote: ((String, Date) -> Bool)?
 
     override init() {
         super.init()
@@ -116,10 +144,18 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
     }
 
     func setArmed(_ shouldArm: Bool) {
+        let wasArmed = armed
         armed = shouldArm
         guard shouldArm else {
             disarm()
             return
+        }
+        // A note left open when the previous recording stopped (see disarm)
+        // must not carry into the next one — and a still-visible panel would
+        // skip arm() below, so reset it by hand before the new session.
+        if !wasArmed, mode == .note {
+            setMode(.transcript, animated: false)
+            panel?.orderOut(nil)
         }
         // arm() can silently no-op if the notch screen doesn't resolve at this exact
         // instant (display reconfiguring, Space switch, brief WindowServer hiccup) —
@@ -180,6 +216,13 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
         autoScrollButton = nil
         askField = nil
         askSubmitButton = nil
+        noteButton = nil
+        noteScrollView = nil
+        noteEditor = nil
+        noteCaption = nil
+        noteSaveButton = nil
+        noteCancelButton = nil
+        noteCreatedAt = nil
         isBigExpanded = false
         lastDisplayedText = nil
         contextMenuOpen = false
@@ -197,6 +240,17 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
         askTicks = 0
         lastDisplayedText = nil
         contextMenuOpen = false
+        // A note still being typed when the recording stopped is all the user
+        // has of it (an auto-stop mid-thought): leave the composer up instead
+        // of wiping it with the rest of the mode state. The caption says it
+        // can no longer be saved; «Отмена» closes it, and the next recording
+        // resets it in setArmed.
+        if mode == .note, !isNoteEmpty {
+            noteSaveButton?.isEnabled = false
+            noteCaption?.textColor = NSColor.systemRed
+            noteCaption?.stringValue = "Запись остановлена — заметку уже не сохранить. Скопируйте текст вручную; «Отмена» закроет панель."
+            return
+        }
         setMode(.transcript, animated: false)
         panel?.orderOut(nil)
     }
@@ -303,6 +357,32 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
         copyButton.font = .systemFont(ofSize: 11)
         copyButton.frame = Self.buttonFrame(for: initialSize, notchHeight: notchHeight, slot: 3)
 
+        let noteButton = FirstMouseButton(title: "Заметка", target: self, action: #selector(beginNote))
+        noteButton.bezelStyle = .inline
+        noteButton.font = .systemFont(ofSize: 11)
+        noteButton.frame = Self.buttonFrame(for: initialSize, notchHeight: notchHeight, slot: 4)
+        noteButton.toolTip = "Заметка во время звонка — попадёт в notes.md с временем нажатия"
+
+        // Note composer — visible only in note mode.
+        let composer = Self.noteComposerFrames(for: initialSize)
+        let noteViews = Self.makeNoteComposer()
+        noteViews.caption.frame = composer.caption
+        noteViews.scroll.frame = composer.editor
+        noteViews.save.frame = composer.save
+        noteViews.cancel.frame = composer.cancel
+        let noteCaption = noteViews.caption
+        let noteScrollView = noteViews.scroll
+        let noteEditor = noteViews.editor
+        let noteSaveButton = noteViews.save
+        let noteCancelButton = noteViews.cancel
+        noteSaveButton.target = self
+        noteSaveButton.action = #selector(saveNote)
+        noteCancelButton.target = self
+        noteCancelButton.action = #selector(cancelNote)
+        // Weak self for the same reason as onContextMenu: the closures live on the view.
+        noteEditor.onSubmit = { [weak self] in self?.saveNote() }
+        noteEditor.onCancel = { [weak self] in self?.cancelNote() }
+
         let content = TrackingView(frame: collapsedFrame)
         content.wantsLayer = true
         content.layer?.backgroundColor = NSColor.black.cgColor
@@ -315,8 +395,13 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
         content.addSubview(modeButton)
         content.addSubview(autoScrollButton)
         content.addSubview(copyButton)
+        content.addSubview(noteButton)
         content.addSubview(askField)
         content.addSubview(askSubmitButton)
+        content.addSubview(noteCaption)
+        content.addSubview(noteScrollView)
+        content.addSubview(noteSaveButton)
+        content.addSubview(noteCancelButton)
         content.onHoverChange = { [weak self] hovering in self?.handleHover(hovering) }
 
         panel.contentView = content
@@ -327,8 +412,14 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
         self.modeButton = modeButton
         self.autoScrollButton = autoScrollButton
         self.copyButton = copyButton
+        self.noteButton = noteButton
         self.askField = askField
         self.askSubmitButton = askSubmitButton
+        self.noteScrollView = noteScrollView
+        self.noteEditor = noteEditor
+        self.noteCaption = noteCaption
+        self.noteSaveButton = noteSaveButton
+        self.noteCancelButton = noteCancelButton
     }
 
     // MARK: - Hover
@@ -354,14 +445,26 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
         // would destroy the thing the user is copying from.
         if contextMenuOpen { return true }
         if let selected = textView?.selectedRange(), selected.length > 0 { return true }
-        guard mode == .askAI else { return false }
-        if askInFlight { return true }
-        if let field = askField, !field.stringValue.trimmingCharacters(in: .whitespaces).isEmpty { return true }
-        return false
+        switch mode {
+        case .transcript:
+            return false
+        case .askAI:
+            if askInFlight { return true }
+            if let field = askField, !field.stringValue.trimmingCharacters(in: .whitespaces).isEmpty { return true }
+            return false
+        case .note:
+            // Same rule as Ask AI, for a typed draft: an empty composer still
+            // auto-hides so the panel never dead-ends.
+            return !isNoteEmpty
+        }
+    }
+
+    private var isNoteEmpty: Bool {
+        (noteEditor?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func currentTargetFrame() -> NSRect {
-        if mode == .askAI { return bigFrame }
+        if mode == .askAI || mode == .note { return bigFrame }
         return isBigExpanded ? bigFrame : expandedFrame
     }
 
@@ -396,6 +499,9 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
             setMode(.askAI)
         case .askAI:
             setMode(.transcript)
+        case .note:
+            // The toggle is hidden in note mode; Save/Cancel are the way out.
+            break
         }
     }
 
@@ -405,8 +511,10 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
         case .transcript:
             modeButton?.title = "Ask AI"
             expandButton?.isHidden = false
+            noteButton?.isHidden = false
             askField?.isHidden = true
             askSubmitButton?.isHidden = true
+            hideNoteComposer()
             // Release key focus so keystrokes return to the app underneath (Zoom, Meet,
             // terminal). The panel stays non-activating throughout.
             if let keyPanel = panel as? KeyPanel {
@@ -419,8 +527,10 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
         case .askAI:
             modeButton?.title = "Транскрипт"
             expandButton?.isHidden = true
+            noteButton?.isHidden = true
             askField?.isHidden = false
             askSubmitButton?.isHidden = false
+            hideNoteComposer()
             // The answer replaces the transcript in the shared text view — drop the
             // tracked text so the next transcript tick re-renders from scratch.
             lastDisplayedText = nil
@@ -443,7 +553,75 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
                 textView?.string = lastAnswer ?? Self.askPlaceholder
                 panel?.makeFirstResponder(askField)
             }
+
+        case .note:
+            // One composer at a time: Ask AI and Раскрыть stand aside, while
+            // the transcript keeps streaming above the note being typed.
+            expandButton?.isHidden = true
+            modeButton?.isHidden = true
+            noteButton?.isHidden = true
+            askField?.isHidden = true
+            askSubmitButton?.isHidden = true
+            noteScrollView?.isHidden = false
+            noteCaption?.isHidden = false
+            noteSaveButton?.isHidden = false
+            noteCancelButton?.isHidden = false
+            noteSaveButton?.isEnabled = true
+            noteCaption?.textColor = .secondaryLabelColor
+            noteCaption?.stringValue = Self.noteHint(for: noteCreatedAt ?? Date())
+            if animated { animate(to: bigFrame) }
+            // Same key-panel dance as Ask AI: typing needs first-responder focus,
+            // which a borderless panel only grants while allowsKey is true.
+            (panel as? KeyPanel)?.allowsKey = true
+            panel?.makeKey()
+            panel?.makeFirstResponder(noteEditor)
         }
+    }
+
+    private func hideNoteComposer() {
+        noteScrollView?.isHidden = true
+        noteCaption?.isHidden = true
+        noteSaveButton?.isHidden = true
+        noteCancelButton?.isHidden = true
+        noteEditor?.string = ""
+        noteCreatedAt = nil
+    }
+
+    // MARK: - Note composer
+
+    @objc private func beginNote() {
+        guard armed, mode == .transcript else { return }
+        hideWorkItem?.cancel()
+        noteCreatedAt = Date()
+        setMode(.note)
+    }
+
+    @objc private func saveNote() {
+        guard mode == .note, armed else { return }
+        let text = (noteEditor?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // Nothing typed: leaving is the same as cancelling.
+        guard !text.isEmpty else {
+            cancelNote()
+            return
+        }
+        // onNote only drops a marker next to session.json; the live Recorder
+        // writes notes.md on its next status tick. Save stays enabled: a failed
+        // write can simply be retried, and the draft is left untouched.
+        guard onNote?(text, noteCreatedAt ?? Date()) == true else {
+            noteCaption?.textColor = NSColor.systemRed
+            noteCaption?.stringValue = "Не удалось сохранить. Нажмите «Сохранить» ещё раз или скопируйте текст вручную."
+            return
+        }
+        setMode(.transcript)
+        flash(noteButton, "✓ Сохранено", restoring: "Заметка")
+    }
+
+    @objc private func cancelNote() {
+        guard mode == .note else { return }
+        noteSaveButton?.isEnabled = true
+        setMode(.transcript)
+        // Closed after the recording already stopped (see disarm): nothing left to show.
+        if !armed { panel?.orderOut(nil) }
     }
 
     // MARK: - Ask AI submit (SPEC_NOTCH_TABS_2026-08-12 §3.2)
@@ -488,13 +666,20 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
     private func animate(to frame: NSRect) {
         guard let panel = panel else { return }
         let size = frame.size
-        let bottomInset = (mode == .askAI) ? Self.askRowHeight : 0
+        let bottomInset: CGFloat
+        switch mode {
+        case .askAI: bottomInset = Self.askRowHeight
+        case .note: bottomInset = Self.noteBottomInset
+        case .transcript: bottomInset = 0
+        }
         let newScrollFrame = Self.scrollFrame(for: size, notchHeight: notchHeight, bottomInset: bottomInset)
         let newExpandFrame = Self.buttonFrame(for: size, notchHeight: notchHeight, slot: 0)
         let newModeFrame = Self.buttonFrame(for: size, notchHeight: notchHeight, slot: 1)
         let askRow = Self.askRowFrame(for: size)
         let newAutoScrollFrame = Self.buttonFrame(for: size, notchHeight: notchHeight, slot: 2)
         let newCopyFrame = Self.buttonFrame(for: size, notchHeight: notchHeight, slot: 3)
+        let newNoteFrame = Self.buttonFrame(for: size, notchHeight: notchHeight, slot: 4)
+        let composer = Self.noteComposerFrames(for: size)
         let savedOrigin = scrollView?.contentView.bounds.origin
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.18
@@ -506,6 +691,11 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
             copyButton?.animator().frame = newCopyFrame
             askField?.animator().frame = askRow.field
             askSubmitButton?.animator().frame = askRow.button
+            noteButton?.animator().frame = newNoteFrame
+            noteScrollView?.animator().frame = composer.editor
+            noteCaption?.animator().frame = composer.caption
+            noteSaveButton?.animator().frame = composer.save
+            noteCancelButton?.animator().frame = composer.cancel
         }, completionHandler: { [weak self] in
             // Resizing re-anchors the visible region — pin it back so the text the
             // user was reading stays exactly where it was (or follow the tail when
@@ -534,10 +724,11 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
         pollTimer = nil
     }
 
-    // Same timer, one branch: transcript tail vs. ask response.
+    // Same timer, one branch per mode: transcript tail (live in transcript and
+    // note mode) vs. ask response.
     private func pollTick() {
         switch mode {
-        case .transcript:
+        case .transcript, .note:
             updateTranscript()
         case .askAI:
             pollAskResponse()
@@ -744,10 +935,15 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
     }
 
     private func flashCopyFeedback() {
-        guard let copyButton = copyButton else { return }
+        flash(copyButton, "✓ Готово", restoring: "Копировать")
+    }
+
+    // Shows `title` on `button` for a moment, then restores it.
+    private func flash(_ button: NSButton?, _ title: String, restoring original: String) {
+        guard let button else { return }
         flashWorkItem?.cancel()
-        copyButton.title = "✓ Готово"
-        let item = DispatchWorkItem { [weak copyButton] in copyButton?.title = "Копировать" }
+        button.title = title
+        let item = DispatchWorkItem { [weak button] in button?.title = original }
         flashWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
     }
@@ -782,6 +978,87 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
         let buttonFrame = NSRect(x: buttonX, y: 6, width: askSubmitWidth, height: askFieldHeight)
         return (fieldFrame, buttonFrame)
     }
+
+    // Builds the note composer's views, hidden; frames and visibility are the
+    // caller's (setUpPanel / note mode). Split out of setUpPanel so
+    // selfCheckViews can exercise real views without a window.
+    fileprivate static func makeNoteComposer() -> (scroll: NSScrollView, editor: NoteTextView, caption: NSTextField, save: NSButton, cancel: NSButton) {
+        let scroll = NSScrollView(frame: .zero)
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .lineBorder
+        scroll.backgroundColor = NSColor.white.withAlphaComponent(0.08)
+        scroll.isHidden = true
+
+        let editor = NoteTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+        editor.placeholder = notePlaceholder
+        editor.font = .systemFont(ofSize: 13)
+        editor.textColor = .white
+        editor.insertionPointColor = .white
+        editor.isRichText = false
+        editor.importsGraphics = false
+        editor.allowsUndo = true
+        editor.isVerticallyResizable = true
+        editor.isHorizontallyResizable = false
+        // Without a floor, a vertically resizable text view shrinks to its text:
+        // a one-line draft would leave the lower box non-clickable.
+        editor.minSize = NSSize(width: 0, height: scroll.contentSize.height)
+        editor.autoresizingMask = [.width]
+        editor.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        editor.textContainerInset = NSSize(width: 5, height: 6)
+        editor.textContainer?.lineFragmentPadding = 0
+        editor.textContainer?.widthTracksTextView = true
+        editor.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: CGFloat.greatestFiniteMagnitude)
+        scroll.documentView = editor
+
+        let caption = NSTextField(labelWithString: "")
+        caption.font = .systemFont(ofSize: 11)
+        caption.textColor = .secondaryLabelColor
+        caption.isHidden = true
+
+        // No key equivalents on purpose: the editor handles ⌘Enter and Esc
+        // itself, and a second binding on the buttons could double-fire.
+        let save = FirstMouseButton(title: "Сохранить", target: nil, action: nil)
+        save.bezelStyle = .inline
+        save.font = .systemFont(ofSize: 11)
+        save.toolTip = "⌘Enter"
+        save.isHidden = true
+
+        let cancel = FirstMouseButton(title: "Отмена", target: nil, action: nil)
+        cancel.bezelStyle = .inline
+        cancel.font = .systemFont(ofSize: 11)
+        cancel.toolTip = "Esc"
+        cancel.isHidden = true
+
+        return (scroll, editor, caption, save, cancel)
+    }
+
+    // Note composer at the bottom of the panel, stacked bottom-up: Save/Cancel
+    // row, multi-line editor, hint caption directly under the transcript. The
+    // caption's top edge plus its margin is noteBottomInset — the space the
+    // composer takes from the transcript scroll view (see scrollFrame).
+    static func noteComposerFrames(for size: NSSize) -> (caption: NSRect, editor: NSRect, save: NSRect, cancel: NSRect) {
+        let buttonY: CGFloat = 6
+        let save = NSRect(x: size.width - noteSaveWidth - noteMargin, y: buttonY, width: noteSaveWidth, height: noteButtonHeight)
+        let cancel = NSRect(x: save.minX - 8 - noteCancelWidth, y: buttonY, width: noteCancelWidth, height: noteButtonHeight)
+        let editorY = buttonY + noteButtonHeight + 6
+        let editor = NSRect(x: noteMargin, y: editorY, width: size.width - noteMargin * 2, height: noteEditorHeight)
+        let caption = NSRect(x: noteMargin, y: editorY + noteEditorHeight + 4, width: size.width - noteMargin * 2, height: noteCaptionHeight)
+        return (caption, editor, save, cancel)
+    }
+
+    // Enter is a newline in the composer, so the hint has to name the real
+    // save shortcut — and shows the moment the note will be anchored to.
+    static func noteHint(for createdAt: Date) -> String {
+        "Заметка на \(noteTimeFormatter.string(from: createdAt)) · ⌘Enter — сохранить · Esc — отмена"
+    }
+
+    private static let noteTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
 
     static func attendeeHeader(from attendees: [String]) -> String {
         "Участники: " + attendees.joined(separator: ", ")
@@ -867,6 +1144,26 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
         assert(slot0.minX >= slot3.maxX, "4-button row overlaps at hover width")
         assert(slot3.minX >= 0, "leftmost button lands off-panel")
 
+        // The fifth slot ("Заметка") only fits because panelWidth grew with it.
+        let slot4 = buttonFrame(for: hoverSize, notchHeight: nh, slot: 4)
+        assert(slot3.minX >= slot4.maxX, "5-button row overlaps at hover width")
+        assert(slot4.minX >= 0, "leftmost button lands off-panel")
+
+        // noteComposerFrames: a bottom-up stack inside the panel, nothing on top
+        // of anything else, and clear of the transcript scroll view above it.
+        let bigSize = NSSize(width: bigWidth, height: 800)
+        let composer = noteComposerFrames(for: bigSize)
+        assert(composer.cancel.maxX <= composer.save.minX, "note buttons overlap")
+        assert(composer.save.maxX <= bigSize.width && composer.cancel.minX >= 0 && composer.save.minY >= 0, "note buttons outside the panel")
+        assert(composer.editor.minY >= composer.save.maxY, "editor overlaps the buttons")
+        assert(composer.caption.minY >= composer.editor.maxY, "caption overlaps the editor")
+        let composerScroll = scrollFrame(for: bigSize, notchHeight: nh, bottomInset: noteBottomInset)
+        assert(composerScroll.minY >= composer.caption.maxY, "transcript scroll view overlaps the note composer")
+        assert(composerScroll.height > 0, "no room left for the transcript above the composer")
+
+        // Enter is a newline in the composer: the hint must name the real save shortcut.
+        assert(noteHint(for: Date(timeIntervalSince1970: 0)).contains("⌘Enter"), "note hint must name the save shortcut")
+
         // utteranceLine: right-click copy targets exactly one display line, nothing
         // leaks from neighbors, clicks below the text give nothing.
         let sample = "Участники: A, B\n[10:00:00] Me: привет\n[10:00:30] Speaker 1: ок\n"
@@ -887,6 +1184,51 @@ final class NotchPanelController: NSObject, NSMenuDelegate {
         assert(panelLevel.rawValue > fullScreenRevealLevel, "panel level \(panelLevel.rawValue) is under the full-screen reveal window (\(fullScreenRevealLevel))")
 
         print("NotchPanelController.selfCheckTailExtraction: OK")
+    }
+
+    // Offscreen smoke check for the composer's real AppKit views — the key
+    // handling and the editor's sizing floor, neither of which the pure
+    // checks above can see. Manual (`--self-test-notch-views`, deliberately not
+    // in test-swift.sh): it types into a text view, which CI's headless job has
+    // never been asked to do.
+    static func selfCheckViews() {
+        let views = makeNoteComposer()
+        views.scroll.frame = noteComposerFrames(for: NSSize(width: bigWidth, height: 800)).editor
+        assert(views.editor.minSize.height == views.scroll.contentSize.height, "editor floor must equal the composer box")
+        assert(views.editor.isEditable && !views.editor.isRichText, "composer must be a plain-text editor")
+
+        var submitted = 0
+        var cancelled = 0
+        views.editor.onSubmit = { submitted += 1 }
+        views.editor.onCancel = { cancelled += 1 }
+
+        // Return and keypad Enter, both with ⌘: submit without typing anything.
+        for keyCode: UInt16 in [36, 76] {
+            let enter = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+                windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+                isARepeat: false, keyCode: keyCode
+            )!
+            views.editor.keyDown(with: enter)
+        }
+        assert(submitted == 2 && views.editor.string.isEmpty, "⌘Enter must submit, not type")
+
+        // Plain Enter must never submit. (Offscreen there is no input context,
+        // so keyDown alone inserts nothing — the newline the text system would
+        // produce is checked through the command it ends up dispatching.)
+        views.editor.keyDown(with: NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+            isARepeat: false, keyCode: 36
+        )!)
+        assert(submitted == 2, "plain Enter must not submit")
+        views.editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        assert(views.editor.string == "\n" && submitted == 2, "plain Enter must be a newline")
+
+        // Esc arrives from the text system as cancelOperation:, not as keyDown.
+        views.editor.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        assert(cancelled == 1, "Esc must cancel")
+        print("NotchPanelController.selfCheckViews: OK")
     }
 }
 
@@ -933,4 +1275,47 @@ private final class KeyPanel: NSPanel {
 private final class CopyTextView: NSTextView {
     var onContextMenu: ((NSEvent) -> NSMenu?)?
     override func menu(for event: NSEvent) -> NSMenu? { onContextMenu?(event) ?? super.menu(for: event) }
+}
+
+// The note composer's editor. ⌘Enter saves and Esc cancels; plain Enter is a
+// newline, which is why this is not the single-line Ask AI field. ⌘Enter has
+// no text-system key binding, so it never reaches doCommand(by:) and is
+// matched on the key itself. NSTextView has no placeholder API — drawn by hand.
+private final class NoteTextView: NSTextView {
+    var onSubmit: (() -> Void)?
+    var onCancel: (() -> Void)?
+    var placeholder = ""
+
+    // kVK_Return / kVK_ANSI_KeypadEnter.
+    private static let returnKey: UInt16 = 36
+    private static let keypadEnterKey: UInt16 = 76
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command),
+           event.keyCode == Self.returnKey || event.keyCode == Self.keypadEnterKey {
+            onSubmit?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func doCommand(by selector: Selector) {
+        if selector == #selector(cancelOperation(_:)) {
+            onCancel?()
+            return
+        }
+        super.doCommand(by: selector)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard string.isEmpty else { return }
+        (placeholder as NSString).draw(
+            at: NSPoint(x: textContainerInset.width, y: textContainerInset.height),
+            withAttributes: [
+                .font: font ?? NSFont.systemFont(ofSize: 13),
+                .foregroundColor: NSColor.disabledControlTextColor,
+            ]
+        )
+    }
 }

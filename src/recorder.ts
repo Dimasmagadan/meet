@@ -14,6 +14,7 @@ import { writeActiveRecordingLock, clearActiveRecordingLock } from "./locks.js";
 import { getCaptureBinPath, writeAtomic, createWarnOnce, spawnBackgroundFinalizer } from "./storage.js";
 import { SummaryScheduler, summaryOutputPath } from "./summary.js";
 import { getSystemPressure } from "./system-monitor.js";
+import { flushNoteMarkers, notesOutputPath } from "./notes.js";
 import { existsSync, readFileSync, unlinkSync, renameSync } from "node:fs";
 
 export interface RecorderOptions {
@@ -308,6 +309,9 @@ export class Recorder {
     // Apply it while this process still owns the active lock, and persist the new
     // output path before the finalizer gets a chance to read session.json.
     await this.applyPendingRetitle();
+    // Last call for the status tick: a note saved right before Stop would
+    // otherwise sit in the session dir until the finalizer deletes it.
+    this.applyPendingNotes();
     clearActiveRecordingLock();
 
     // Persist "stopped" only after the capture is down and the lock is
@@ -467,6 +471,21 @@ export class Recorder {
     try { unlinkSync(markerPath); } catch {}
 
     process.stdout.write(`\n${chalk.green(`Renamed to "${marker.title}"`)}\n`);
+  }
+
+  // Applies note markers dropped by the menu bar's notch panel ("Заметка").
+  // Sync on purpose: it runs in the same status tick as applyPendingRetitle's
+  // folder rename, and an awaited append could land in a path being moved.
+  private applyPendingNotes(): void {
+    try {
+      const written = flushNoteMarkers(this.session.sessionDir, this.outputFile, this.session.startedAt);
+      if (written > 0) {
+        const count = written === 1 ? "Note" : `Notes (${written})`;
+        process.stdout.write(`\n${chalk.green(`${count} saved → ${notesOutputPath(this.outputFile)}`)}\n`);
+      }
+    } catch (err) {
+      this.warn("notes flush failed", err);
+    }
   }
 
   // Applies a pending `meet ask` request dropped by the notch panel's Ask AI mode
@@ -732,6 +751,7 @@ export class Recorder {
       );
 
       this.applyPendingTags();
+      this.applyPendingNotes();
       void this.applyPendingRetitle().catch((err) => this.warn("pending retitle failed", err));
       this.applyPendingAskQuestion();
       this.checkAutoStop();

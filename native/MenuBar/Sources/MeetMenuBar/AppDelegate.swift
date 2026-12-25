@@ -31,6 +31,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         notchPanelController.onAsk = { [weak self] question in
             self?.recordingController.ask(question: question) ?? false
         }
+        notchPanelController.onNote = { [weak self] text, createdAt in
+            self?.recordingController.note(text: text, createdAt: createdAt) ?? false
+        }
         recordingController.onStartFailed = { [weak self] message in
             DispatchQueue.main.async {
                 self?.showAlert(title: "Cannot start recording", message: message)

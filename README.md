@@ -23,6 +23,7 @@ Local meeting transcription for macOS (Apple Silicon). Records mic + system audi
 - **Auto-stop** — configurable max duration and no-speech timeout
 - **Attention alerts** — macOS notification + terminal recap when someone says your name during a call
 - **Live extractive summary** — rolling `summary.md` next to `transcript.md`, resource-aware (pauses under load)
+- **In-call notes** — while recording, the notch panel's "Заметка" button opens a multi-line composer under the live transcript (⌘Enter saves, Esc cancels). Notes are appended to `notes.md` next to `transcript.md`, each stamped with the time the button was clicked, so a note lines up with the finalized transcript.
 - **Meeting index** (optional) — Summary/Decisions/Action Items via opencode, for both imports and live recordings
 - **Crash safety** — finalized chunks and transcript survive hard kills. Meet can retain draft text and audio after a failed or empty final decode. Foreground `meet finalize` exits with status `1` when the session needs another attempt.
 - **Russian language** optimized (configurable for any language)

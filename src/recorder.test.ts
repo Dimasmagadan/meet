@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { formatLagStatus, planRetitle, readAskMarker } from "./recorder.js";
@@ -155,7 +155,7 @@ function makeRecorderSession(sessionDir: string, meetingDir: string): Session {
 async function withRecorderHarness(
   child: FakeCapture,
   spawnChild: () => FakeCapture,
-  fn: (harness: { sessionDir: string; lockPath: string; exitCalls: number[] }) => Promise<void>,
+  fn: (harness: { sessionDir: string; meetingDir: string; recorder: Recorder; lockPath: string; exitCalls: number[] }) => Promise<void>,
 ): Promise<void> {
   const savedHome = process.env.HOME;
   const tempHome = mkdtempSync(join(tmpdir(), "meet-recorder-home-"));
@@ -188,7 +188,7 @@ async function withRecorderHarness(
     };
     const recorder = new Recorder(session, config, opts);
     runPromise = recorder.run();
-    await fn({ sessionDir, lockPath: join(tempHome, ".meet", "sessions", "active-recording.lock"), exitCalls });
+    await fn({ sessionDir, meetingDir, recorder, lockPath: join(tempHome, ".meet", "sessions", "active-recording.lock"), exitCalls });
     await runPromise;
   } catch (err) {
     fnThrew = true;
@@ -480,4 +480,55 @@ test("a rejecting togglePause does not crash the process (P3 row 20)", async () 
     rmSync(meetingDir, { recursive: true, force: true });
     rmSync(tempHome, { recursive: true, force: true });
   }
+});
+
+// --- In-call notes: notch panel "Заметка" → note-request-*.json → notes.md ---
+// The panel drops the marker; only the Recorder may write into the meeting
+// folder (a mid-call retitle moves it).
+
+test("a note marker in the session dir lands in the meeting folder's notes.md", async () => {
+  const child = new FakeCapture();
+  await withRecorderHarness(
+    child,
+    () => child,
+    async ({ sessionDir, meetingDir, recorder, exitCalls }) => {
+      writeFileSync(
+        join(sessionDir, "note-request-abc.json"),
+        JSON.stringify({ id: "abc", text: "Спросить про доступ", createdAt: new Date().toISOString() }),
+        "utf-8",
+      );
+      // The 5s status tick calls this same method; invoked directly to keep the test fast.
+      (recorder as unknown as { applyPendingNotes(): void }).applyPendingNotes();
+      assert.deepEqual(readdirSync(sessionDir).filter((name) => name.startsWith("note-request-")), [], "marker consumed");
+      assert.match(
+        readFileSync(join(meetingDir, "notes.md"), "utf-8"),
+        /^# Заметки — .+\n\n\*\*\[\d{2}:\d{2}:\d{2}\]\*\* Спросить про доступ\n$/,
+      );
+      // The harness awaits run() after fn returns — end the recording or it never settles.
+      child.kill();
+      await awaitCondition(() => exitCalls.length > 0, 5000);
+      // The stop flush must not append the same note twice.
+      assert.equal(readFileSync(join(meetingDir, "notes.md"), "utf-8").match(/Спросить про доступ/g)?.length, 1);
+    },
+  );
+});
+
+test("a note saved right before Stop still lands in notes.md", async () => {
+  const child = new FakeCapture();
+  await withRecorderHarness(
+    child,
+    () => child,
+    async ({ sessionDir, meetingDir, exitCalls }) => {
+      // No status tick runs before the stop, so only stopRecording's flush can carry it.
+      writeFileSync(
+        join(sessionDir, "note-request-last.json"),
+        JSON.stringify({ id: "last", text: "В самом конце", createdAt: new Date().toISOString() }),
+        "utf-8",
+      );
+      child.kill();
+      await awaitCondition(() => exitCalls.length > 0, 5000);
+      assert.equal(existsSync(join(meetingDir, "notes.md")), true, "stopRecording must flush notes before the finalizer starts");
+      assert.match(readFileSync(join(meetingDir, "notes.md"), "utf-8"), /\*\*\[\d{2}:\d{2}:\d{2}\]\*\* В самом конце\n$/);
+    },
+  );
 });
