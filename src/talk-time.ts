@@ -30,12 +30,12 @@ export interface ComputeTalkTimeParams {
   // is disabled or failed, in which case sys talk time falls back to the same
   // chunk-counting method used for mic, reported as a single "Others" row.
   diarSegments: DiarSegment[];
-  // Keys of mic chunks the final pass dropped as cross-channel echo (P1/P2).
+  // Keys of chunks (mic or sys) the final pass dropped as cross-channel echo.
   // The live pipeline still records an RMS for these (and, pre-drop, may have
   // stored text for them too) — without excluding them here, a loud
-  // echo-dropped chunk is unioned into "Me" even though its text never
-  // survived, while the same audio is also counted on the sys side under
-  // "Speaker N" (N1). Mic-only; sys entries are never echo-dropped.
+  // echo-dropped chunk is counted toward its own channel even though its text
+  // never survived, while the same audio is also counted on the other side
+  // (N1).
   droppedEchoKeys?: Set<string>;
 }
 

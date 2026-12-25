@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chunkToTimestamp, entriesFromSession, makeHeader, assembleMarkdown, parseTranscriptEntries, transcriptEntriesToMap, timestampToChunkIndex, rewriteMarkdown } from "./assembler.js";
+import { chunkToTimestamp, entriesFromSession, makeHeader, assembleMarkdown, mergeAdjacentSegments, parseTranscriptEntries, transcriptEntriesToMap, timestampToChunkIndex, rewriteMarkdown } from "./assembler.js";
 import type { Session, TranscriptEntry } from "./types.js";
 
 describe("chunkToTimestamp", () => {
@@ -461,5 +461,72 @@ describe("fallback chain crossing midnight", () => {
     assert.strictEqual(entries[1].text, "После полуночи");
     assert.strictEqual(entries[2].chunkIndex, 3);
     assert.strictEqual(entries[2].text, "Ответ после полуночи");
+  });
+});
+
+describe("mergeAdjacentSegments", () => {
+  const base = { source: "mic" as const, chunkIndex: 1, timestamp: "14:30:05", speaker: "Me" };
+
+  it("joins consecutive segments of one speaker into one line without touching the input", () => {
+    const first: TranscriptEntry = { ...base, text: "У меня сейчас VPN выключен.", chunkSpan: { fromMs: 1000, toMs: 4000 } };
+    const second: TranscriptEntry = { ...base, timestamp: "14:30:09", text: "Компании тоже.", chunkSpan: { fromMs: 4100, toMs: 6500 } };
+
+    assert.deepStrictEqual(mergeAdjacentSegments([first, second]), [
+      { ...first, text: "У меня сейчас VPN выключен. Компании тоже.", chunkSpan: { fromMs: 1000, toMs: 6500 } },
+    ]);
+    assert.strictEqual(first.text, "У меня сейчас VPN выключен.");
+    assert.deepStrictEqual(first.chunkSpan, { fromMs: 1000, toMs: 4000 });
+  });
+
+  it("keeps a speaker change and another chunk apart", () => {
+    const entries: TranscriptEntry[] = [
+      { ...base, chunkSpan: { fromMs: 0, toMs: 2000 }, text: "Один" },
+      { ...base, speaker: "Unknown", chunkSpan: { fromMs: 2000, toMs: 2200 }, text: "просто" },
+      { ...base, source: "sys", speaker: "Speaker 1", chunkSpan: { fromMs: 2200, toMs: 4000 }, text: "Два" },
+      { ...base, chunkIndex: 2, chunkSpan: { fromMs: 0, toMs: 1500 }, text: "Три" },
+      { ...base, chunkIndex: 2, chunkSpan: { fromMs: 1500, toMs: 2500 }, text: "Четыре" },
+    ];
+
+    assert.deepStrictEqual(mergeAdjacentSegments(entries).map(({ text }) => text), ["Один", "просто", "Два", "Три Четыре"]);
+  });
+
+  it("joins across the other channel's utterance that falls between them in time", () => {
+    const first: TranscriptEntry = { ...base, text: "Первое.", chunkSpan: { fromMs: 0, toMs: 2000 } };
+    const other: TranscriptEntry = { ...base, source: "sys", speaker: "Speaker 1", text: "Реплика собеседника.", chunkSpan: { fromMs: 1000, toMs: 3000 } };
+    const second: TranscriptEntry = { ...base, timestamp: "14:30:07", text: "Второе.", chunkSpan: { fromMs: 2100, toMs: 4000 } };
+
+    // Time order, as the final pass delivers it; the joined line keeps the place of its first segment.
+    assert.deepStrictEqual(mergeAdjacentSegments([first, other, second]), [
+      { ...first, text: "Первое. Второе.", chunkSpan: { fromMs: 0, toMs: 4000 } },
+      other,
+    ]);
+  });
+
+  it("does not join across another speaker in the same channel", () => {
+    const entries: TranscriptEntry[] = [
+      { ...base, chunkSpan: { fromMs: 0, toMs: 2000 }, text: "Один" },
+      { ...base, speaker: "Speaker 2", chunkSpan: { fromMs: 2000, toMs: 2200 }, text: "вставка" },
+      { ...base, chunkSpan: { fromMs: 2200, toMs: 4000 }, text: "Два" },
+    ];
+
+    assert.deepStrictEqual(mergeAdjacentSegments(entries).map(({ text }) => text), ["Один", "вставка", "Два"]);
+  });
+
+  it("starts a new line after a pause", () => {
+    const entries: TranscriptEntry[] = [
+      { ...base, chunkSpan: { fromMs: 0, toMs: 2000 }, text: "Один" },
+      { ...base, chunkSpan: { fromMs: 4500, toMs: 6000 }, text: "Два" },
+    ];
+
+    assert.deepStrictEqual(mergeAdjacentSegments(entries), entries);
+  });
+
+  it("leaves whole-chunk entries alone", () => {
+    const entries: TranscriptEntry[] = [
+      { ...base, text: "Без сегментов" },
+      { ...base, text: "Тоже" },
+    ];
+
+    assert.deepStrictEqual(mergeAdjacentSegments(entries), entries);
   });
 });

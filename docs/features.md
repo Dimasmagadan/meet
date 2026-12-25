@@ -70,7 +70,7 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 <!-- FEATURES:finalization -->
 ## Finalization pipeline
 
-- **Final retranscription pass** — Whisper emits timestamped speech segments from each chunk. Diarization labels segments by overlap with speech intervals and uses word timings when available to split a segment across a speaker change. Ambiguous speech is labeled `Unknown`. With a current AudioCapture build, final timestamps follow the capture clock through pauses and capture restarts.
+- **Final retranscription pass** — Whisper emits timestamped speech segments from each chunk. Diarization labels segments by overlap with speech intervals and uses word timings when available to split a segment across a speaker change. Ambiguous speech is labeled `Unknown`. With a current AudioCapture build, final timestamps follow the capture clock through pauses and capture restarts. Consecutive segments of one speaker share a line until a pause of two seconds. When mic and system audio both carry the same speech, the fuller copy stays and the other is dropped as echo once it repeats enough of its words in order; copies under eight words are dropped only on an exact match.
 - **Silence gating** — when enabled, live transcription, final passes, and recovery keep a chunk when its RMS reaches the channel threshold or when five consecutive 20 ms frames reach it. This lets short replies through in otherwise quiet chunks.
 - **Live text fallback** — Meet retains audio for `meet finalize` after an interrupted final transcription pass. If a chunk with draft text fails to decode or returns an empty result, Meet can keep the draft and audio for retry. A retry skips draft text for chunks already removed as echo and can still use a new decode.
 - **Sorted markdown rewrite** — entries interleaved by timestamp, `Me` / `Speaker N`, with the Talk Time footer.
@@ -184,6 +184,7 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 | `liveSpeakerLabels` | `true` | Live per-chunk speaker labels (needs the registry) |
 | `liveSpeakerMatchThreshold` | `0.7` | Minimum cosine for live registry identification. A near match can reuse an anonymous session label. |
 | `micEchoAttribution` | `true` | Mic echo attribution on finalize (no-headset "Me" mislabels) |
+| `micEchoCoverageThreshold` | `0.75` | Share of its words a cross-channel echo copy must repeat, in order, to be dropped. Of two overlapping copies the fuller one stays. Raise toward `1` to keep more near-duplicates. |
 | `micEchoMatchThreshold` | `0.7` | Mic echo attribution match threshold |
 | `attentionAlerts` | `true` | Live trigger-word alerts |
 | `summaryEnabled` | `true` | Live extractive summary |

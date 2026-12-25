@@ -11,9 +11,10 @@ export interface FinalChunkResult {
   audible?: boolean;
   segments?: Array<WhisperSegment & { recoveredEntry?: TranscriptEntry }>;
   recoveredEntries?: TranscriptEntry[];
-  // P2: echoFraction at the best-correlated lag against the sys neighbourhood,
-  // set only when the correlation already cleared micEchoCorrelationThreshold
-  // (final-pass.ts). Undefined means "not computed / not correlated enough".
+  // P2: echoFraction at the best-correlated lag against the sys timeline on
+  // the capture clock, set only when the correlation already cleared
+  // micEchoCorrelationThreshold (final-pass.ts). Undefined means "not
+  // computed / not correlated enough".
   micEchoScore?: number;
 }
 
@@ -87,26 +88,94 @@ function isAcknowledgement(text: string): boolean {
   return tokens.every((t) => ACKNOWLEDGEMENTS.has(t));
 }
 
-export function hasTimedSysCounterpart(mic: WhisperSegment, sysSegments: WhisperSegment[]): boolean {
-  const micTokens = tokenize(mic.text);
-  if (micTokens.length === 0) return false;
+const NEGATIONS = new Set(["не", "нет", "ни", "нельзя"]);
+const DEFAULT_COVERAGE_THRESHOLD = 0.75;
+const DEFAULT_ECHO_FRACTION_THRESHOLD = 0.9;
+// A short reply is as likely the user answering as bleed, and a few words fit
+// inside any long system segment: below this many tokens a copy is dropped
+// only when a single nearby segment says exactly the same.
+const MIN_FUZZY_ECHO_TOKENS = 8;
+// One- or two-word segments are never dropped on their own.
+const MIN_KEPT_SEGMENT_TOKENS = 3;
+// Whatever a copy says past its twin in the other channel was never heard there.
+const MAX_ECHO_TAIL_TOKENS = 3;
+// Whisper timestamps are approximate, and bleed reaches the mic a little
+// after the system channel.
+const ECHO_TIME_TOLERANCE_MS = 500;
 
-  const nearby = sysSegments.filter((sys) => {
-    const overlap = Math.min(mic.toMs, sys.toMs) - Math.max(mic.fromMs, sys.fromMs);
-    return overlap > 0 && overlap >= (sys.toMs - sys.fromMs) / 2;
-  }).sort((a, b) => a.fromMs - b.fromMs);
+// Longest-common-subsequence share of a segment's tokens inside the speech of
+// the other channel that it overlaps in time. The two channels decode one
+// utterance differently, so exact equality left bleed in as duplicates.
+// Undefined when the segment is not just that utterance: it carries a
+// different number of negations (a substring can omit or add a "не") or runs
+// more than a few words past the other channel's text.
+function timedEchoCoverage(tokens: string[], counterpartTokens: string[]): number | undefined {
+  const lcs: number[][] = Array.from({ length: tokens.length + 1 }, () =>
+    new Array<number>(counterpartTokens.length + 1).fill(0));
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    for (let j = counterpartTokens.length - 1; j >= 0; j--) {
+      lcs[i][j] = tokens[i] === counterpartTokens[j]
+        ? lcs[i + 1][j + 1] + 1
+        : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+    }
+  }
 
-  const micText = micTokens.join(" ");
-  // A substring can omit a negation or qualifier from the system utterance.
-  return nearby.some((sys) => tokenize(sys.text).join(" ") === micText) ||
-    (micTokens.length >= 3 && nearby.flatMap((sys) => tokenize(sys.text)).join(" ") === micText);
+  let first = -1;
+  let last = -1;
+  let tail = tokens.length;
+  for (let i = 0, j = 0; i < tokens.length && j < counterpartTokens.length;) {
+    if (tokens[i] === counterpartTokens[j]) {
+      if (first < 0) first = j;
+      last = j;
+      tail = tokens.length - 1 - i;
+      i++;
+      j++;
+    } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+  if (tail > MAX_ECHO_TAIL_TOKENS) return;
+  // A leading negation sits outside the matched span but negates it.
+  while (first > 0 && NEGATIONS.has(counterpartTokens[first - 1])) first--;
+
+  const negations = (words: string[], from: number, to: number) =>
+    words.slice(from, to).filter((token) => NEGATIONS.has(token)).length;
+  if (negations(tokens, 0, tokens.length) !== negations(counterpartTokens, first, last + 1)) return;
+
+  return lcs[0][0] / tokens.length;
+}
+
+export function hasTimedCounterpart(
+  segment: WhisperSegment,
+  counterparts: WhisperSegment[],
+  coverageThreshold = DEFAULT_COVERAGE_THRESHOLD,
+): boolean {
+  const tokens = tokenize(segment.text);
+  if (tokens.length === 0) return false;
+
+  const nearby = counterparts.filter((other) => (
+    other.fromMs < segment.toMs + ECHO_TIME_TOLERANCE_MS && other.toMs > segment.fromMs - ECHO_TIME_TOLERANCE_MS
+  ));
+  if (nearby.length === 0) return false;
+
+  const otherTokens = nearby.flatMap(({ text }) => tokenize(text));
+  if (tokens.length < MIN_FUZZY_ECHO_TOKENS) {
+    const text = tokens.join(" ");
+    return nearby.some((other) => tokenize(other.text).join(" ") === text);
+  }
+  const coverage = timedEchoCoverage(tokens, otherTokens);
+  return coverage !== undefined && coverage >= coverageThreshold;
 }
 
 export interface FilterConfig {
   silenceGate?: boolean;
   micRmsThresholdDb: number;
-  // P1: mic tokens covered by the sys {N-1,N,N+1} neighbourhood at or above
-  // this fraction are dropped as echo (asymmetric coverage, not Jaccard).
+  // Share of a segment's tokens the other channel's speech at the same time
+  // must repeat, in order, for the copy to be dropped as echo. Timed segments
+  // compare against the segments they overlap; whole-chunk text falls back to
+  // the sys {N-1,N,N+1} neighbourhood below.
   micEchoCoverageThreshold?: number;
   // P2: mic.micEchoScore (echoFraction at the best-correlated lag) at or
   // above this fraction is dropped as echo. Only set when final-pass.ts's
@@ -118,22 +187,26 @@ export type SpeechProjection = (
   source: "mic" | "sys", index: number, segment: WhisperSegment,
 ) => WhisperSegment | undefined;
 
+// Both channels carry the same speech as echo. Of two overlapping copies the
+// fuller one stays: the other channel's segments repeat ≥ coverageThreshold of
+// its tokens, in order, and it runs at most MAX_ECHO_TAIL_TOKENS words past
+// them. `counterparts` holds the other channel's segments by chunk index.
 export function timedEchoMatcher(
-  system: Map<number, WhisperSegment[]>,
+  counterparts: Map<number, WhisperSegment[]>,
+  counterpartSource: "mic" | "sys",
   project?: SpeechProjection,
+  coverageThreshold = DEFAULT_COVERAGE_THRESHOLD,
 ): (index: number, segment: WhisperSegment) => boolean {
-  if (!project) return (index, segment) => hasTimedSysCounterpart(segment, system.get(index) ?? []);
+  const ownSource = counterpartSource === "sys" ? "mic" : "sys";
+  if (!project) return (index, segment) => hasTimedCounterpart(segment, counterparts.get(index) ?? [], coverageThreshold);
 
-  const timeline = [...system].flatMap(([index, segments]) =>
-    segments.flatMap((segment) => project("sys", index, segment) ?? []));
+  const timeline = [...counterparts].flatMap(([index, segments]) =>
+    segments.flatMap((segment) => project(counterpartSource, index, segment) ?? []));
   return (index, segment) => {
-    const mic = project("mic", index, segment);
-    return mic !== undefined && hasTimedSysCounterpart(mic, timeline);
+    const own = project(ownSource, index, segment);
+    return own !== undefined && hasTimedCounterpart(own, timeline, coverageThreshold);
   };
 }
-
-const DEFAULT_COVERAGE_THRESHOLD = 0.75;
-const DEFAULT_ECHO_FRACTION_THRESHOLD = 0.9;
 
 export function filterEntries(
   results: FinalChunkResult[],
@@ -155,12 +228,17 @@ export function filterEntries(
     if (sys && sys.text) sysTokensByIndex.set(idx, tokenize(sys.text));
     if (sys?.segments) sysSegmentsByIndex.set(idx, sys.segments);
   }
-  const hasTimedEcho = timedEchoMatcher(sysSegmentsByIndex, project);
 
   const coverageThreshold = config.micEchoCoverageThreshold ?? DEFAULT_COVERAGE_THRESHOLD;
   const echoFractionThreshold = config.micEchoFractionThreshold ?? DEFAULT_ECHO_FRACTION_THRESHOLD;
+  const hasTimedEcho = timedEchoMatcher(sysSegmentsByIndex, "sys", project, coverageThreshold);
 
-  const kept: FinalChunkResult[] = [];
+  // P3 (SPEC_SAFETY_NET_2026-10-31 §7 row 1): same-index mic+sys must land
+  // mic-first — the live path and entriesFromSession put "Me" before the
+  // sys chunk at equal timestamps, and the old sys-first push here made
+  // the final rewrite flip that order.
+  const keptMic = new Map<number, FinalChunkResult | null>();
+  const keptMicSegments = new Map<number, WhisperSegment[]>();
 
   const indices = [...byIndex.keys()].sort((a, b) => a - b);
   for (const idx of indices) {
@@ -168,12 +246,7 @@ export function filterEntries(
     const mic = chunks.find((c) => c.source === "mic");
     const sys = chunks.find((c) => c.source === "sys");
 
-    // P3 (SPEC_SAFETY_NET_2026-10-31 §7 row 1): same-index mic+sys must land
-    // mic-first — the live path and entriesFromSession put "Me" before the
-    // sys chunk at equal timestamps, and the old sys-first push here made
-    // the final rewrite flip that order. Mic decisions run first; both rows
-    // are appended below in mic-first order.
-    let micKept = false;
+    let keptMicResult: FinalChunkResult | null = null;
 
     if (mic && mic.text) {
       // Same accumulator as the echo/duplicate drops below: the finalize safety
@@ -185,10 +258,11 @@ export function filterEntries(
         droppedEcho?.push(mic);
       } else if (mic.segments) {
         const segments = mic.segments.filter((segment) => (
-          tokenize(segment.text).length < 3 || !hasTimedEcho(idx, segment)
+          tokenize(segment.text).length < MIN_KEPT_SEGMENT_TOKENS || !hasTimedEcho(idx, segment)
         ));
         if (segments.length > 0) {
-          kept.push({ ...mic, text: segments.map((segment) => segment.text).join(" "), segments });
+          keptMicResult = { ...mic, text: segments.map((segment) => segment.text).join(" "), segments };
+          keptMicSegments.set(idx, segments);
         } else {
           droppedEcho?.push(mic);
         }
@@ -223,14 +297,39 @@ export function filterEntries(
             // here made it see a shrunk final pass and revert the whole thing.
             droppedEcho?.push(mic);
           } else {
-            micKept = true;
+            keptMicResult = mic;
           }
         }
       }
     }
+    keptMic.set(idx, keptMicResult);
+  }
 
-    if (micKept) kept.push(mic!);
-    if (sys && sys.text) kept.push(sys);
+  // A mic copy survives when it runs past its system twin, which then holds
+  // nothing the mic copy lacks.
+  const hasMicCounterpart = timedEchoMatcher(keptMicSegments, "mic", project, coverageThreshold);
+
+  const kept: FinalChunkResult[] = [];
+  for (const idx of indices) {
+    const mic = keptMic.get(idx) ?? null;
+    if (mic) kept.push(mic);
+
+    const sys = byIndex.get(idx)?.find((c) => c.source === "sys");
+    if (!sys?.text) continue;
+    if (!sys.segments) {
+      kept.push(sys);
+      continue;
+    }
+    const segments = sys.segments.filter((segment) => (
+      tokenize(segment.text).length < MIN_KEPT_SEGMENT_TOKENS || !hasMicCounterpart(idx, segment)
+    ));
+    if (segments.length === 0) {
+      droppedEcho?.push(sys);
+    } else {
+      kept.push(segments.length === sys.segments.length
+        ? sys
+        : { ...sys, text: segments.map((segment) => segment.text).join(" "), segments });
+    }
   }
 
   return kept;

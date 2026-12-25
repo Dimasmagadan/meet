@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { projectSpeechToCaptureTime, type CaptureTiming } from "./capture-timing.js";
 import {
   filterEntries,
+  hasTimedCounterpart,
   isDuplicate,
   isAcknowledgement,
   normalizeForComparison,
@@ -207,6 +208,130 @@ describe("filterEntries", () => {
     const kept = filterEntries([sys, mic], config, [],
       (source, index, segment) => projectSpeechToCaptureTime(session, timing, source, index, segment));
     assert.deepStrictEqual(kept.find(({ source }) => source === "mic")?.segments, [acrossPause, reply]);
+  });
+
+  it("drops a mic segment the system channel decoded differently", () => {
+    const echo = { fromMs: 100, toMs: 2800, text: "Контур, да. Ещё в трансляции там какой-то интерактив. А, это, по-моему, как раз в телемасте." };
+    const sys = { ...makeResult("sys", 1, echo.text), segments: [
+      { fromMs: 400, toMs: 2000, text: "Контур, да. Еще в трансляции там какой-то интерактив." },
+      { fromMs: 2200, toMs: 3900, text: "А, это, по-моему, как раз телемасте интерактив." },
+    ] };
+    const mic = { ...makeResult("mic", 1, echo.text), segments: [echo] };
+    const droppedEcho: FinalChunkResult[] = [];
+
+    assert.deepStrictEqual(filterEntries([mic, sys], config, droppedEcho), [sys]);
+    assert.deepStrictEqual(droppedEcho.map(({ source, index }) => [source, index]), [["mic", 1]]);
+  });
+
+  it("matches a system segment that starts just after the mic one", () => {
+    const echo = { fromMs: 0, toMs: 1500, text: "Выпустим релиз в пятницу" };
+    const mic = { ...makeResult("mic", 1, echo.text), segments: [echo] };
+    const sysWith = (fromMs: number) => ({ ...makeResult("sys", 1, echo.text), segments: [{ fromMs, toMs: fromMs + 1500, text: echo.text }] });
+
+    assert.deepStrictEqual(filterEntries([mic, sysWith(1900)], config)[0].source, "sys");
+    assert.deepStrictEqual(filterEntries([mic, sysWith(2500)], config)[0].segments, [echo]);
+  });
+
+  it("drops the system copy when the mic copy runs past it", () => {
+    const full = { fromMs: 0, toMs: 5000, text: "То есть, если я выберу любой логотип, он автоматически справа мне выводит варианты" };
+    const cut = { fromMs: 300, toMs: 3200, text: "То есть, если я выберу любой логотип, он автоматически" };
+    const mic = { ...makeResult("mic", 1, full.text), segments: [full] };
+    const sys = { ...makeResult("sys", 1, cut.text), segments: [cut] };
+    const droppedEcho: FinalChunkResult[] = [];
+
+    assert.deepStrictEqual(filterEntries([mic, sys], config), [mic]);
+    assert.deepStrictEqual(filterEntries([sys, mic], config, droppedEcho), [mic]);
+    assert.deepStrictEqual(droppedEcho.map(({ source, index }) => [source, index]), [["sys", 1]]);
+  });
+
+  it("keeps only the system segments the mic copy does not cover", () => {
+    const micSegment = { fromMs: 0, toMs: 4000, text: "Закрыли задачу по логотипу для базы знаний, выбрали наконец-то, что они хотят, и отправили на согласование" };
+    const covered = { fromMs: 200, toMs: 3900, text: "Закрыли задачу по логотипу для базы знаний. Выбрали, наконец-то, что они хотят." };
+    const distinct = { fromMs: 4500, toMs: 6000, text: "Спрошу у Наташи насчёт дедлайна" };
+    const mic = { ...makeResult("mic", 1, micSegment.text), segments: [micSegment] };
+    const sys = { ...makeResult("sys", 1, `${covered.text} ${distinct.text}`), segments: [covered, distinct] };
+
+    const kept = filterEntries([sys, mic], config);
+    assert.deepStrictEqual(kept.map(({ source }) => source), ["mic", "sys"]);
+    assert.deepStrictEqual(kept[1].segments, [distinct]);
+    assert.equal(kept[1].text, "Спрошу у Наташи насчёт дедлайна");
+  });
+
+  it("keeps both copies when each says something the other lacks", () => {
+    const micSegment = { fromMs: 0, toMs: 3000, text: "Нужно обновить старые скриншоты на HR и добавить кнопку" };
+    const sysSegment = { fromMs: 0, toMs: 3000, text: "Нам нужно обновить скриншоты на странице HR" };
+    const mic = { ...makeResult("mic", 1, micSegment.text), segments: [micSegment] };
+    const sys = { ...makeResult("sys", 1, sysSegment.text), segments: [sysSegment] };
+
+    assert.deepStrictEqual(filterEntries([sys, mic], config), [mic, sys]);
+  });
+
+  it("keeps mic speech that merely shares words with the system channel", () => {
+    const talkOver = { fromMs: 0, toMs: 4000, text: "Ну я думаю, что это можно сделать потом" };
+    const mic = { ...makeResult("mic", 1, talkOver.text), segments: [talkOver] };
+    const sys = { ...makeResult("sys", 1, ""), segments: [
+      { fromMs: 0, toMs: 5000, text: "Я думаю, это надо сделать сейчас, потом посмотрим, что можно" },
+    ] };
+
+    assert.deepStrictEqual(filterEntries([mic, sys], config)[0].segments, [talkOver]);
+  });
+
+  it("keeps a mic copy that carries a negation the system one lacks", () => {
+    const reply = { fromMs: 0, toMs: 2500, text: "Я не думаю, что это хорошая идея для проекта" };
+    const mic = { ...makeResult("mic", 1, reply.text), segments: [reply] };
+    const sys = { ...makeResult("sys", 1, ""), segments: [{ fromMs: 0, toMs: 2500, text: "Я думаю, что это хорошая идея для проекта" }] };
+
+    assert.deepStrictEqual(filterEntries([mic, sys], config)[0].segments, [reply]);
+  });
+
+  it("keeps a mic segment that runs past its system copy", () => {
+    const sysText = "Давайте обсудим квартальные цели и метрики и задачи на следующий месяц подробнее";
+    const segment = (text: string) => ({ fromMs: 0, toMs: 4000, text });
+    const sys = { ...makeResult("sys", 1, sysText), segments: [segment(sysText)] };
+    const runsPast = segment(`${sysText} Я подготовлю короткую презентацию`);
+    const trailingFiller = segment(`${sysText} Ну да`);
+
+    assert.deepStrictEqual(filterEntries([{ ...makeResult("mic", 1, runsPast.text), segments: [runsPast] }, sys], config)[0].segments, [runsPast]);
+    assert.deepStrictEqual(filterEntries([{ ...makeResult("mic", 1, trailingFiller.text), segments: [trailingFiller] }, sys], config), [sys]);
+  });
+
+  it("keeps short segments unless a system segment says exactly the same", () => {
+    const da = { fromMs: 3000, toMs: 3400, text: "Да" };
+    const reply = { fromMs: 3000, toMs: 3400, text: "Ну да, пожалуй" };
+    const longer = { ...makeResult("sys", 1, ""), segments: [{ fromMs: 3000, toMs: 4000, text: "Ну да, пожалуй, давай" }] };
+
+    assert.deepStrictEqual(filterEntries([{ ...makeResult("mic", 1, da.text), segments: [da] }, longer], config)[0].segments, [da]);
+    assert.deepStrictEqual(filterEntries([{ ...makeResult("mic", 1, reply.text), segments: [reply] }, longer], config)[0].segments, [reply]);
+    assert.equal(hasTimedCounterpart(da, [da]), true);
+  });
+
+  it("honours micEchoCoverageThreshold", () => {
+    const echo = { fromMs: 0, toMs: 3000, text: "Давайте обсудим квартальные цели и метрики сегодня после обеда" };
+    const mic = { ...makeResult("mic", 1, echo.text), segments: [echo] };
+    const sys = { ...makeResult("sys", 1, echo.text), segments: [{ fromMs: 0, toMs: 3000, text: "Давайте обсудим квартальные цели и метрики сегодня" }] };
+
+    assert.deepStrictEqual(filterEntries([mic, sys], config), [sys]);
+    assert.deepStrictEqual(filterEntries([mic, sys], { ...config, micEchoCoverageThreshold: 0.9 })[0].segments, [echo]);
+  });
+
+  it("drops a decoded-differently copy only from eight words on", () => {
+    const sysText = "Нужно обновить старые скриншоты на странице HR перед релизом";
+    const sys = { ...makeResult("sys", 1, sysText), segments: [{ fromMs: 0, toMs: 4000, text: sysText }] };
+    const copy = (text: string) => ({ ...makeResult("mic", 1, text), segments: [{ fromMs: 0, toMs: 4000, text }] });
+    // Both omit words of the system sentence; neither is an exact match.
+    const sevenWords = copy("Нужно обновить старые скриншоты HR перед релизом");
+    const eightWords = copy("Нужно обновить старые скриншоты странице HR перед релизом");
+
+    assert.deepStrictEqual(filterEntries([sevenWords, sys], config)[0].segments, sevenWords.segments);
+    assert.deepStrictEqual(filterEntries([eightWords, sys], config), [sys]);
+  });
+
+  it("keeps a short reply that merely sits inside a longer system utterance", () => {
+    const reply = { fromMs: 0, toMs: 2500, text: "Я думаю, это надо сделать" };
+    const mic = { ...makeResult("mic", 1, reply.text), segments: [reply] };
+    const sys = { ...makeResult("sys", 1, ""), segments: [{ fromMs: 0, toMs: 6000, text: "Послушайте, я думаю, это надо сделать сейчас и потом проверить" }] };
+
+    assert.deepStrictEqual(filterEntries([mic, sys], config)[0].segments, [reply]);
   });
 
   it("drops mic acknowledgement during sys speech", () => {

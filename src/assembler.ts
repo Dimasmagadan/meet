@@ -26,6 +26,44 @@ export function compareRecordedEntries(a: TranscriptEntry, b: TranscriptEntry): 
     Number(b.source === "mic") - Number(a.source === "mic");
 }
 
+// Whisper cuts one utterance into segments and diarization cuts again at each
+// speaker change, so a line is a speaker's continuous speech inside a chunk.
+export const UTTERANCE_GAP_MS = 2000;
+
+// Entries arrive in time order with the two channels interleaved, so whether
+// two of a speaker's segments sit next to each other in the array says nothing
+// about whether the speaker paused. A line stays open per channel (source +
+// chunk): a segment joins the line its channel left open when the speaker is
+// the same and the gap is short. Another segment of that channel in between —
+// a speaker change — closes the line, so nothing jumps over a turn.
+export function mergeAdjacentSegments(entries: TranscriptEntry[]): TranscriptEntry[] {
+  const merged: TranscriptEntry[] = [];
+  const open = new Map<string, { line: TranscriptEntry; speaker: string | undefined; toMs: number }>();
+  for (const entry of entries) {
+    if (!entry.chunkSpan) {
+      merged.push(entry);
+      continue;
+    }
+    const key = `${entry.source}-${entry.chunkIndex}`;
+    const current = open.get(key);
+    const continues = current !== undefined && current.speaker === entry.speaker &&
+      entry.chunkSpan.fromMs - current.toMs <= UTTERANCE_GAP_MS;
+    if (continues) {
+      const head = current.line;
+      head.text += ` ${entry.text}`;
+      head.chunkSpan = { fromMs: head.chunkSpan!.fromMs, toMs: Math.max(head.chunkSpan!.toMs, entry.chunkSpan.toMs) };
+      if (head.words && entry.words) head.words = [...head.words, ...entry.words];
+      else delete head.words;
+      current.toMs = entry.chunkSpan.toMs;
+      continue;
+    }
+    const line = { ...entry, chunkSpan: { ...entry.chunkSpan } };
+    merged.push(line);
+    open.set(key, { line, speaker: entry.speaker, toMs: entry.chunkSpan.toMs });
+  }
+  return merged;
+}
+
 export function entriesFromSession(
   session: Session,
   results: Map<string, string>,

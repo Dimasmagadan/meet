@@ -15,7 +15,7 @@ import {
 } from "./audio-metrics.js";
 import { filterEntries, type FinalChunkResult, type FilterConfig } from "./filters.js";
 import { chunkToTimestamp, compareRecordedEntries } from "./assembler.js";
-import { projectSpeechToCaptureTime, readCaptureTiming, type CaptureTiming } from "./capture-timing.js";
+import { captureTimeSlices, projectSpeechToCaptureTime, readCaptureTiming, type CaptureTiming } from "./capture-timing.js";
 import { makeDeadline, throttleHold, type PressureSensor } from "./system-monitor.js";
 import { MIC_OR_SYS_CHUNK_RE, sortChunkFilenames } from "./regex-utils.js";
 
@@ -94,10 +94,11 @@ export async function forEachAudibleChunk(
 
 export interface FinalPassResult {
   entries: TranscriptEntry[];
-  // Keys (`${source}-${paddedIndex}`) of mic entries dropped as cross-channel
-  // echo (P1 coverage or P2 audio score) — the finalize safety net excludes
-  // these from its "did the final pass lose entries" comparison, since
-  // effective echo filtering is supposed to shrink the entry count.
+  // Keys (`${source}-${paddedIndex}`) of chunks whose every entry was dropped
+  // as cross-channel echo — a mic copy the sys speech covers, or a sys copy a
+  // fuller mic copy covers. The finalize safety net excludes these from its
+  // "did the final pass lose entries" comparison, since effective echo
+  // filtering is supposed to shrink the entry count.
   droppedEchoKeys: Set<string>;
   // Every chunk that completed its final-pass processing, including audible
   // chunks whose successful transcription cleaned to empty text. Finalization
@@ -107,11 +108,11 @@ export interface FinalPassResult {
   emptyFallbackKeys: Set<string>;
   // WAV read or decoder failures, including chunks with usable fallback text.
   failedKeys: Set<string>;
-  // Mic chunk indices whose RMS envelope correlated with the sys neighbourhood
-  // (P2 correlation gate passed, regardless of echoFraction) — acoustic
-  // evidence of speaker bleed, transcription-independent. The finalize
-  // mic-echo attribution step embeds only these; with headphones the set is
-  // empty and that step costs nothing.
+  // Mic chunk indices whose RMS envelope correlated with the sys timeline on
+  // the capture clock (P2 correlation gate passed, regardless of echoFraction)
+  // — acoustic evidence of speaker bleed, transcription-independent. The
+  // finalize mic-echo attribution step embeds only these; with headphones the
+  // set is empty and that step costs nothing.
   echoCorrelatedMicIndices: Set<number>;
 }
 
@@ -139,12 +140,11 @@ export async function runFinalPass(
     liveByChunk.set(key, entries);
   }
 
-  // Per-~100ms-frame RMS envelope, keyed by chunk index (P2). Frame arrays are
-  // tiny (~300 floats per 30s chunk) — kept for the whole meeting, unlike the
-  // raw samples they're derived from, which are discarded after each chunk.
-  const frameSize = frameSizeForRate(16000);
-  const micFramesByIndex = new Map<number, number[]>();
-  const sysFramesByIndex = new Map<number, number[]>();
+  const timing = captureTiming ?? await readCaptureTiming(session.sessionDir);
+  const frameMs = 100;
+  const frameSize = frameSizeForRate(16000, frameMs);
+  const micFramesByIndex = new Map<number, Map<number, number>>();
+  const sysFrames = new Map<number, number>();
 
   // One wall-clock budget for the whole pass, threaded into every per-chunk
   // throttleHold so a many-chunk pass can't stall N × pollMs under load. Live
@@ -166,8 +166,17 @@ export async function runFinalPass(
       return;
     }
 
-    const frames = frameRmsDb(chunk.samples, frameSize);
-    (chunk.source === "mic" ? micFramesByIndex : sysFramesByIndex).set(chunk.index, frames);
+    const frames = chunk.source === "sys" ? sysFrames : new Map<number, number>();
+    for (const slice of captureTimeSlices(session, timing, chunk.source, chunk.index, 0, chunk.samples.length / 16)) {
+      const firstSlot = Math.ceil(slice.startMs / frameMs);
+      const firstSample = Math.round((slice.fromMs + firstSlot * frameMs - slice.startMs) * 16);
+      const lastSample = Math.round(slice.toMs * 16);
+      const completeFrames = Math.floor((lastSample - firstSample) / frameSize);
+      if (completeFrames <= 0) continue;
+      const envelope = frameRmsDb(chunk.samples.subarray(firstSample, firstSample + completeFrames * frameSize), frameSize);
+      for (const [offset, db] of envelope.entries()) frames.set(firstSlot + offset, db);
+    }
+    if (chunk.source === "mic") micFramesByIndex.set(chunk.index, frames);
 
     if (!chunk.audible) {
       results.push({
@@ -239,29 +248,18 @@ export async function runFinalPass(
     onProgress?.(done, total);
   }, beforeChunk);
 
-  // P2: lag-search each mic chunk's envelope against its sys {N-1,N,N+1}
-  // neighbourhood (mirrors the P1 text window). Only chunks whose best
-  // correlation clears the threshold get a micEchoScore at all — filters.ts
-  // then drops on echoFraction, which is what stays safe under overlap.
   for (const r of results) {
     if (r.source !== "mic") continue;
     const micFrames = micFramesByIndex.get(r.index);
-    if (!micFrames || micFrames.length === 0) continue;
-
-    const sysWindow = [
-      ...(sysFramesByIndex.get(r.index - 1) ?? []),
-      ...(sysFramesByIndex.get(r.index) ?? []),
-      ...(sysFramesByIndex.get(r.index + 1) ?? []),
-    ];
-    if (sysWindow.length === 0) continue;
+    if (!micFrames?.size) continue;
 
     const { correlation, echoFraction } = computeMicEchoScore(
       micFrames,
-      sysWindow,
+      sysFrames,
       config.micRmsThresholdDb,
       config.sysRmsThresholdDb
     );
-    if (correlation >= config.micEchoCorrelationThreshold) {
+    if (echoFraction > 0 && correlation >= config.micEchoCorrelationThreshold) {
       r.micEchoScore = echoFraction;
       echoCorrelatedMicIndices.add(r.index);
     }
@@ -275,7 +273,6 @@ export async function runFinalPass(
   };
 
   const droppedEcho: FinalChunkResult[] = [];
-  const timing = captureTiming ?? await readCaptureTiming(session.sessionDir);
   const filtered = filterEntries(results, filterConfig, droppedEcho,
     (source, index, segment) => projectSpeechToCaptureTime(session, timing, source, index, segment));
   const droppedEchoKeys = new Set(

@@ -292,3 +292,67 @@ test("full Whisper JSON splits a mixed segment into speaker turns on the PCM tim
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("acoustic echo follows capture time across missing and incomplete chunks", async (t) => {
+  const pattern = [0, 1, 0, 0.4, 1, 0, 0.7, 0, 1, 0.3, 0, 1];
+  const sessionStart = Date.parse(makeSession("").startedAt);
+  const config = {
+    ...DEFAULT_CONFIG,
+    gateHeavyPasses: false,
+    lowerProcessPriority: false,
+    whisperBin: "/usr/bin/false",
+  };
+
+  async function check(
+    files: Array<{ name: string; frames: number[]; anchors?: Array<[number, number]> }>,
+    expected: number[],
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "meet-echo-clock-"));
+    try {
+      for (const { name, frames, anchors } of files) {
+        const path = join(dir, name + ".wav");
+        writeFileSync(path, makeBurstWav(frames));
+        if (anchors) {
+          writeFileSync(path + ".timing.json", JSON.stringify(anchors.map(([frame, timeMs]) => ({
+            sampleOffset: frame * 1600,
+            unixMs: sessionStart + timeMs,
+          }))));
+        }
+      }
+      const result = await runFinalPass(makeSession(dir), config);
+      assert.deepEqual([...result.echoCorrelatedMicIndices], expected);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  await t.test("matches across short system chunks with unrelated indices", async () => {
+    await check([
+      { name: "mic-001", frames: pattern, anchors: [[0, 30000]] },
+      { name: "sys-003", frames: pattern.slice(0, 6), anchors: [[0, 30000]] },
+      { name: "sys-004", frames: pattern.slice(6), anchors: [[0, 30600]] },
+    ], [1]);
+  });
+
+  await t.test("keeps the nominal gap left by a missing legacy WAV", async () => {
+    await check([
+      { name: "mic-002", frames: pattern },
+      { name: "sys-001", frames: pattern.slice(0, 6) },
+      { name: "sys-003", frames: pattern.slice(6) },
+    ], []);
+  });
+
+  await t.test("does not join frames across a pause hidden inside a WAV", async () => {
+    await check([
+      { name: "mic-001", frames: pattern, anchors: [[0, 0]] },
+      { name: "sys-001", frames: pattern, anchors: [[0, 0], [6, 10000]] },
+    ], []);
+  });
+
+  await t.test("matches a genuine echo when both channels resume after a pause", async () => {
+    await check([
+      { name: "mic-001", frames: pattern, anchors: [[0, 0], [6, 10000]] },
+      { name: "sys-001", frames: pattern, anchors: [[0, 0], [6, 10000]] },
+    ], [1]);
+  });
+});

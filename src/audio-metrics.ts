@@ -182,46 +182,38 @@ export interface EchoScoreResult {
   echoFraction: number;
 }
 
-// Searches every offset in sysWindow (the sys {N-1,N,N+1} neighbourhood
-// envelope, same locality as the P1 text check) for the best-correlated
-// alignment with micFrames, then computes echoFraction only at that lag:
-// the share of *audible* mic frames whose aligned sys frame is also audible.
-// A chunk where the user talks over the far end has mic energy in frames
-// where sys is silent, so echoFraction — not correlation — is what protects
-// genuine "Me" speech from being dropped.
+// Acoustic delay is local to the capture clock. Missing frames contribute
+// neither correlation nor echo coverage.
 export function computeMicEchoScore(
-  micFrames: number[],
-  sysWindow: number[],
+  micFrames: ReadonlyMap<number, number>,
+  sysFrames: ReadonlyMap<number, number>,
   micSpeechThresholdDb: number,
   sysSpeechThresholdDb: number
 ): EchoScoreResult {
-  if (micFrames.length === 0 || sysWindow.length < micFrames.length) {
-    return { correlation: 0, echoFraction: 0 };
-  }
+  const minimumPairs = Math.max(4, Math.ceil(micFrames.size * 0.75));
+  const micAudible = [...micFrames.values()].filter((db) => db >= micSpeechThresholdDb).length;
+  let best: EchoScoreResult = { correlation: 0, echoFraction: 0 };
+  if (micAudible === 0 || micFrames.size < minimumPairs) return best;
 
-  let bestR = -Infinity;
-  let bestStart = 0;
-  for (let start = 0; start <= sysWindow.length - micFrames.length; start++) {
-    const candidate = sysWindow.slice(start, start + micFrames.length);
-    const r = pearsonCorrelation(micFrames, candidate);
-    if (r > bestR) {
-      bestR = r;
-      bestStart = start;
+  // Frame slots are 100 ms. Allow up to 500 ms of capture and playback delay.
+  for (const lag of [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5]) {
+    const mic: number[] = [];
+    const sys: number[] = [];
+    let bothAudible = 0;
+    for (const [slot, micDb] of micFrames) {
+      const sysDb = sysFrames.get(slot + lag);
+      if (sysDb === undefined) continue;
+      mic.push(micDb);
+      sys.push(sysDb);
+      if (micDb >= micSpeechThresholdDb && sysDb >= sysSpeechThresholdDb) bothAudible++;
+    }
+    if (mic.length < minimumPairs || bothAudible === 0) continue;
+    const correlation = pearsonCorrelation(mic, sys);
+    if (correlation > best.correlation) {
+      best = { correlation, echoFraction: bothAudible / micAudible };
     }
   }
-  if (bestR === -Infinity) return { correlation: 0, echoFraction: 0 };
-
-  const aligned = sysWindow.slice(bestStart, bestStart + micFrames.length);
-  let micAudible = 0;
-  let bothAudible = 0;
-  for (let i = 0; i < micFrames.length; i++) {
-    if (micFrames[i] >= micSpeechThresholdDb) {
-      micAudible++;
-      if (aligned[i] >= sysSpeechThresholdDb) bothAudible++;
-    }
-  }
-  const echoFraction = micAudible === 0 ? 0 : bothAudible / micAudible;
-  return { correlation: bestR, echoFraction };
+  return best;
 }
 
 export function makeSilentWav(durationSamples: number = 240000): Buffer {

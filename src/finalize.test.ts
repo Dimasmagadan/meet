@@ -701,14 +701,13 @@ done
     writeFileSync(outputFile, originalDraft);
     const options = { foreground: true, pauseForActiveRecording: false };
     const first = await finalizeSession(dir, options);
+    // The two sys segments sit 10 ms apart: one utterance, one line.
     assert.deepStrictEqual(first.entries.map(({ source, text }) => [source, text]), [
-      ["sys", "common remote phrase"],
-      ["sys", "another remote phrase"],
+      ["sys", "common remote phrase another remote phrase"],
       ["mic", "quiet live phrase"],
     ]);
     assert.deepStrictEqual(first.entries.map(({ timestamp }) => timestamp), [
       formatRecordingTimestamp(startedAt + 43150),
-      formatRecordingTimestamp(startedAt + 43310),
       formatRecordingTimestamp(startedAt + 120000),
     ]);
     assert.match(first.session.lastError ?? "", /unrecovered audio in chunks: mic-004/);

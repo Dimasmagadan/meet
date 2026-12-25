@@ -15,7 +15,7 @@ Local meeting transcription for macOS (Apple Silicon). Records mic + system audi
 - **Speaker rename** — `meet rename` swaps a diarized label for a real name across a finished meeting's output
 - **Talk-time stats** — per-speaker duration/percentage footer on every finalized transcript
 - **Live transcription** — chunks processed during recording, transcript written incrementally
-- **Final retranscription pass** — the final model emits timestamped speech segments. Diarization uses word timings when available to split a segment across a speaker change. Ambiguous speech is labeled `Unknown`. With a current AudioCapture build, final timestamps include pauses and capture restarts.
+- **Final retranscription pass** — the final model emits timestamped speech segments. Diarization uses word timings when available to split a segment across a speaker change. Ambiguous speech is labeled `Unknown`. With a current AudioCapture build, final timestamps include pauses and capture restarts. Consecutive segments of one speaker share a line until a pause of two seconds. When mic and system audio both carry the same speech, the fuller copy stays and the other is dropped as echo once it repeats enough of its words in order; copies under eight words are dropped only on an exact match.
 - **Parakeet A/B pass** (optional) — re-transcribes with Parakeet-TDT alongside whisper for manual quality comparison
 - **Custom vocabulary** — hot-reloadable `vocabulary.json` biases whisper toward rare names/jargon
 - **File import** — transcribe existing audio/video files (m4a, mp3, mp4, wav, etc.)
@@ -293,6 +293,7 @@ Config file: `~/.meet/config.json` (written by `meet model`, read with defaults 
 | `liveSpeakerLabels` | `true` | Live per-chunk speaker identification (requires `speakerRegistryEnabled`) |
 | `liveSpeakerMatchThreshold` | `0.7` | Minimum cosine for live registry identification. A near match can reuse an anonymous session label. |
 | `micEchoAttribution` | `true` | Match mic echo to diarized speakers. Timed copies are compared on the capture clock. Retries remember chunks removed as echo. Mic-only text is relabeled. |
+| `micEchoCoverageThreshold` | `0.75` | Share of its words a cross-channel echo copy must repeat, in order, to be dropped. Of two overlapping copies the fuller one stays. Raise toward `1` to keep more near-duplicates. |
 | `micEchoMatchThreshold` | `0.7` | Cosine threshold for the mic echo attribution (below the finalize threshold — echo-degraded voiceprints score lower) |
 | `attentionAlerts` | `true` | Master switch for live trigger-word alerts |
 | `triggersPath` | `./triggers.json` | Trigger word list |

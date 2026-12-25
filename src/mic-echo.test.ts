@@ -193,6 +193,42 @@ test("runMicEchoAttributionStep", async (t) => {
     }
   });
 
+  await t.test("drops a voice-matched mic utterance whose system copy was decoded differently", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "meet-test-mic-echo-"));
+    try {
+      const analysisBin = join(dir, "embed");
+      writeFileSync(analysisBin, [
+        "#!/usr/bin/env node",
+        'process.stdout.write(JSON.stringify({ embedding: Array.from({ length: 256 }, (_, i) => Number(i === 1)) }));',
+      ].join("\n"), { mode: 0o755 });
+      writeFileSync(join(dir, "mic-001.wav"), makeSineWav(440, 32000));
+      const session = makeSession(dir);
+      const common = { chunkIndex: 1, timestamp: "14:30:00" };
+      const bleed = {
+        ...common, source: "mic" as const,
+        text: "Контур, да. Ещё в трансляции там какой-то интерактив. А, это, по-моему, как раз в телемасте.",
+        chunkSpan: { fromMs: 0, toMs: 2000 },
+      };
+      const sys = {
+        ...common, source: "sys" as const,
+        text: "Контур, да. Еще в трансляции там какой-то интерактив. А, это, по-моему, как раз телемасте интерактив.",
+        chunkSpan: { fromMs: 300, toMs: 2400 },
+      };
+
+      const result = await runMicEchoAttributionStep(
+        session, { ...baseConfig, analysisBin, lowerProcessPriority: false },
+        [bleed, sys], SPEAKERS, new Map(), new Set([1]), new Map(), {},
+        noop, noop, new Set<string>(),
+      );
+
+      assert.deepStrictEqual(result.entries, [sys]);
+      assert.equal(result.dropped, 1);
+      assert.equal(result.relabeled, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   await t.test("skips when disabled", async () => {
     const sessionDir = mkdtempSync(join(tmpdir(), "meet-test-mic-echo-"));
     try {

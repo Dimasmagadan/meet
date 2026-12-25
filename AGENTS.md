@@ -183,12 +183,12 @@ After recording stops:
 
 1. **Live pass** — remaining unprocessed chunks transcribed with small model
 2. **Final pass** (optional, `finalRetranscribe: true`) — all chunks re-transcribed with the final model (medium by default; turbo opt-in via `meet model turbo --final`)
-3. **Echo/duplicate filtering** — removes repeated segments from final pass
+3. **Echo/duplicate filtering** — a timed copy is dropped when the other channel's speech at the same time (capture clock, ±500 ms) repeats ≥ `micEchoCoverageThreshold` of its tokens in order; of two overlapping copies the fuller one stays, mic or sys. Copies under eight words need an exact match; whole-chunk text falls back to the sys {N-1,N,N+1} neighbourhood. The acoustic gate (RMS-envelope correlation) aligns both channels on the capture clock with a ±500 ms lag search (see `filters.ts`, `final-pass.ts`)
 4. **Silence gating** — chunks below RMS threshold filtered out
 5. **Diarization** (optional, `diarizationEnabled: true`) — `AudioAnalysis diarize` labels system-audio entries "Speaker N", written to `speakers.json`
 6. **Mic echo attribution** (`micEchoAttribution: true`, needs diarization) — mic chunks with P2-correlated bleed evidence are voice-matched against the sys speakers; confident matches are dropped as echo (sys text covers them) or relabeled "Me" → "Speaker N" — see `mic-echo.ts`
 7. **Talk-time stats** — per-speaker duration/percentage, appended as a `## Talk Time` footer
-8. **Rewrite** — sorted, deduplicated markdown written to output file
+8. **Rewrite** — consecutive segments of one speaker in a channel merge into one line until a pause of two seconds (`mergeAdjacentSegments`), then sorted, deduplicated markdown is written to the output file
 9. **Parakeet A/B pass** (optional, `parakeetComparePass: true`) — re-transcribes the same chunks with Parakeet-TDT, writes `transcript.parakeet.md` + `ab-report.json` for manual comparison
 10. **opencode index** (optional, `opencodeIndexPass: false`) — generates `index.md` (Summary/Decisions/Action Items) via `runOpencodeIndex()`, fails open (warns, never blocks the transcript)
 

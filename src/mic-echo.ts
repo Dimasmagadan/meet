@@ -154,20 +154,20 @@ export async function runMicEchoAttributionStep(
   entries: TranscriptEntry[],
   speakerEmbeddings: Map<string, number[]>,
   labelOverrides: Map<string, string>,
-  // Mic chunk indices whose RMS envelope correlated with the sys neighbourhood
-  // (final pass, P2) — acoustic evidence of speaker bleed. When the final pass
-  // didn't run, null embeds every mic chunk with text instead. With headphones
-  // the set is empty and the step costs nothing.
+  // Mic chunk indices whose RMS envelope correlated with the sys timeline on
+  // the capture clock (final pass, P2) — acoustic evidence of speaker bleed.
+  // When the final pass didn't run, null embeds every mic chunk with text
+  // instead. With headphones the set is empty and the step costs nothing.
   echoCandidateIndices: Set<number> | null,
   storedRmsMap: Map<string, number>,
   speakersRecord: Record<string, unknown>,
   warn: (msg: string) => void,
   log: (msg: string) => void,
-  // Keys ("mic-NNN") the final pass already dropped as cross-channel echo
-  // (P1/P2). Those chunks never reach `entries` (candidates below), so they
-  // can't be attributed/relabeled here — but buildMicSegments still needs
-  // them excluded, or a loud dropped chunk gets a "Me" span from its RMS
-  // record alone. Add chunks here when this pass drops all of their entries.
+  // Keys ("mic-NNN" / "sys-NNN") the final pass already dropped as cross-
+  // channel echo. Those chunks never reach `entries` (candidates below), so
+  // they can't be attributed/relabeled here — but buildMicSegments still needs
+  // the mic ones excluded, or a loud dropped chunk gets a "Me" span from its
+  // RMS record alone. Add chunks here when this pass drops all of their entries.
   droppedEchoKeys: Set<string> = new Set(),
   captureTiming?: CaptureTiming,
 ): Promise<MicEchoAttributionOutcome> {
@@ -246,8 +246,9 @@ export async function runMicEchoAttributionStep(
   if (attributed.size === 0) return none;
 
   const timing = captureTiming ?? await readCaptureTiming(session.sessionDir);
-  const hasTimedEcho = timedEchoMatcher(sysSegmentsByIndex,
-    (source, index, segment) => projectSpeechToCaptureTime(session, timing, source, index, segment));
+  const hasTimedEcho = timedEchoMatcher(sysSegmentsByIndex, "sys",
+    (source, index, segment) => projectSpeechToCaptureTime(session, timing, source, index, segment),
+    config.micEchoCoverageThreshold);
   const drops = new Set<TranscriptEntry>();
   for (const entry of attributed.keys()) {
     const covered = entry.chunkSpan

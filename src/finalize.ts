@@ -6,7 +6,7 @@ import type { Session, Config, TranscriptEntry, FinalizeProgress, EntryRecord } 
 import { loadConfig, resolveModelPath, resolveAnalysisBin, writeAtomic } from "./storage.js";
 import { Pipeline } from "./pipeline.js";
 import { copyLiveTranscript, runFinalPass } from "./final-pass.js";
-import { entriesFromSession, compareRecordedEntries, rewriteMarkdown, parseTranscriptEntries, transcriptEntriesToMap } from "./assembler.js";
+import { entriesFromSession, compareRecordedEntries, mergeAdjacentSegments, rewriteMarkdown, parseTranscriptEntries, transcriptEntriesToMap } from "./assembler.js";
 import { acquireFinalizerLock, releaseFinalizerLock, isActiveRecording, acquireGlobalFinalPassLock, releaseGlobalFinalPassLock, readGlobalFinalPassLock, acquireRegistryLock, releaseRegistryLock } from "./locks.js";
 import { analyzeWavFileWithSamples, passesSilenceGate } from "./audio-metrics.js";
 import { applyCaptureTiming, readCaptureTiming, type CaptureTiming } from "./capture-timing.js";
@@ -939,7 +939,7 @@ export async function finalizeSession(
       if (!Array.isArray(fallbackEntries)) throw new Error("Invalid final entries");
       if (Array.isArray(saved.droppedEchoKeys)) {
         for (const key of saved.droppedEchoKeys) {
-          if (typeof key === "string" && /^mic-\d{3,}$/.test(key)) droppedEchoKeys.add(key);
+          if (typeof key === "string" && /^(mic|sys)-\d{3,}$/.test(key)) droppedEchoKeys.add(key);
         }
       }
     } catch {
@@ -1142,7 +1142,7 @@ export async function finalizeSession(
           warn(`speakers.json write failed: ${err instanceof Error ? err.message : String(err)}`);
         });
 
-        entries = applyCaptureTiming(entries, session, captureTiming);
+        entries = applyCaptureTiming(mergeAdjacentSegments(entries), session, captureTiming);
         if (captureTiming.size > 0 || droppedEchoKeys.size > 0 || entries.some((entry) => entry.chunkSpan)) {
           await writeAtomic(finalEntriesPath, JSON.stringify({ entries, droppedEchoKeys: [...droppedEchoKeys] }));
         }

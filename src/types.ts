@@ -90,11 +90,15 @@ export interface Config {
   diarizationEnabled: boolean;
   diarizationMinOverlap: number;
   // Cross-channel echo filtering (final pass only, SPEC_MIC_ECHO_FILTERING_2026-08-05).
-  // P1: mic tokens covered by the sys {N-1,N,N+1} neighbourhood at/above this
-  // fraction are dropped as echo (asymmetric coverage, not symmetric Jaccard).
+  // Share of its tokens a copy must repeat, in order, in the other channel's
+  // speech at the same time before it is dropped as echo — in either channel:
+  // of two overlapping copies the fuller one stays. Copies under eight words
+  // are dropped only on an exact match. Whole-chunk text falls back to the
+  // sys {N-1,N,N+1} neighbourhood (asymmetric coverage, not symmetric Jaccard).
   micEchoCoverageThreshold: number;
-  // P2: minimum envelope correlation (best lag over the sys neighbourhood)
-  // for a mic chunk to even be considered for the audio echo gate.
+  // P2: minimum envelope correlation with the sys timeline on the capture
+  // clock (best lag within ±500 ms) for a mic chunk to even be considered
+  // for the audio echo gate.
   micEchoCorrelationThreshold: number;
   // P2: minimum echoFraction (share of audible mic frames explained by an
   // aligned sys frame) to drop the chunk. Conservative by design — a chunk
