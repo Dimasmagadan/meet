@@ -5,11 +5,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
-### Fixed
-- remote-party speech no longer piles up under "Me": whisper subtitle-credit hallucinations («Продолжение следует…», «Субтитры создавал…», garbled «…Корректор А. …» lines) are now filtered; mic-channel diarization (`micDiarizationEnabled`) runs alongside sys diarization and folds leaked remote speech into the sys speakers' labels (voiceprint or time-overlap) instead of only working when sys found nobody; the single-voice mic auto-enroll refuses to enroll a voice already registered as a remote speaker; finalize warns loudly when the sys channel captured audio but produced almost no text (wrong output device)
+## [1.5.0] - 2026-12-25
 
 ### Added
-- `meet doctor` now reports self-print presence and mic-diarization state on the registry line; speakers.json gains a `sysHealth` diagnostic for the sys-dead case
+- **menubar:** in-call notes from the notch panel — «Заметка» opens a multi-line composer under the live transcript; each note lands in `notes.md` next to `transcript.md`, stamped with the click time
+- **menubar:** show the app version in the menu and the Settings footer (stamped from package.json at build time)
+- **finalize:** split mic voices when the user is silent — with a self voiceprint enrolled, voices clearly unlike it get "Speaker N" instead of staying "Me"; the decision is recorded in speakers.json under `micDiarization`
+- an effectively empty system-audio channel now opens `transcript.md` with a notice and sends a macOS notification (`sysChannelNotify`); speakers.json gains a `sysHealth` diagnostic for that case
+- `meet doctor` reports self-print presence and mic-diarization state on the registry line
+- `meet speakers identify` / `review` / `name` / `merge` — find, name and merge unnamed registry voices across past meetings
+- **menubar:** notch panel copy + autoscroll controls — new text appends without moving what you read, auto-scroll is an opt-in toggle, right-click copies a line, the selection or the whole text
+- **eval:** Pear Chats, CS-FLEURS and MUSAN pilots
+
+### Changed
+- **finalize:** keep the fuller echo copy, merge lines — a timed copy is dropped when the other channel's speech at the same time repeats most of its tokens in order (copies under eight words need an exact match); consecutive segments of one speaker merge into one line until a two-second pause
+- **finalize:** preserve speech through finalization — recoverable audio is kept when the final decoder loses live text, attribution and echo filtering use speech spans, capture timing survives pauses and restarts, and the self voiceprint requires explicit enrollment
+- mic-channel diarization (`micDiarizationEnabled`) runs alongside sys diarization and folds leaked remote speech into the sys speakers' labels (voiceprint, then time-overlap) instead of only working when sys found nobody
+
+### Fixed
+- remote speech no longer piles up under "Me": whisper subtitle-credit hallucinations («Продолжение следует…», «Субтитры создавал…», garbled «…Корректор А. …» lines) are filtered
+- **finalize:** drop relabelled mic echo after a split — a bleed copy no longer survives as a duplicate "Speaker N" line
+- the single-voice mic auto-enroll refuses to enroll a voice already registered as a remote speaker
+- restore the exec bit on dist/main.js after every build, which broke the global `meet` shim (exit 126)
 
 ## [1.4.0] - 2026-10-31
 
