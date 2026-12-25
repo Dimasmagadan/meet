@@ -21,7 +21,8 @@ import { runParakeetPass } from "./parakeet-pass.js";
 import { appendPostFinalizeNote } from "./summary.js";
 import { runOpencodeIndex } from "./opencode.js";
 import { makeDeadline, throttleHold, type PressureSensor } from "./system-monitor.js";
-import { loadRegistry, saveRegistry, applyRegistryToSpeakers, appendMatchesLog, matchesLogPath, matchSelf, type SpeakerBackend } from "./speaker-registry.js";
+import { sendPlainNotification } from "./attention.js";
+import { loadRegistry, saveRegistry, applyRegistryToSpeakers, appendMatchesLog, matchesLogPath, matchSelf, selfScore, type SpeakerBackend } from "./speaker-registry.js";
 
 // Re-applies the registry's display-name overrides to the Talk Time footer
 // rows. `computeTalkTime` reads canonical "Speaker N" labels off the segments
@@ -513,12 +514,59 @@ interface MicDiarizationOutcome {
   labelOverrides: Map<string, string>;
 }
 
+// How far under speakerMatchThreshold a mic cluster's cosine to the enrolled
+// self print must sit before it counts as another speaker when no cluster
+// cleared the threshold. The band in between keeps "Me" on purpose: degraded
+// audio pulls the user's own cosine under the threshold but rarely this far,
+// while a different person's voice usually sits well below it.
+const MIC_SELF_FAR_MARGIN = 0.25;
+
+// What the mic split decided, kept in speakers.json under `micDiarization`.
+// The step used to return early without a trace, which left an all-"Me"
+// meeting indistinguishable from one where it never ran.
+export interface MicDiarizationRecord {
+  outcome: "no-speech" | "skipped" | "me" | "split";
+  reason?: string;
+  selfThreshold: number;
+  farBelow: number;
+  clusters: Array<{ id: string; seconds: number; selfScore: number | null; label?: string }>;
+}
+
+function recordMicDiarization(
+  speakersRecord: Record<string, unknown>,
+  outcome: MicDiarizationRecord["outcome"],
+  reason: string | undefined,
+  rawSegments: DiarSegment[],
+  scores: Map<string, number | null>,
+  threshold: number,
+  labelByRaw?: Map<string, string>,
+): void {
+  const round = (value: number, digits: number) => Math.round(value * 10 ** digits) / 10 ** digits;
+  speakersRecord.micDiarization = {
+    outcome,
+    ...(reason ? { reason } : {}),
+    selfThreshold: threshold,
+    farBelow: threshold - MIC_SELF_FAR_MARGIN,
+    clusters: [...new Set(rawSegments.map(({ speaker }) => speaker))].map((id) => {
+      const score = scores.get(id) ?? null;
+      return {
+        id,
+        seconds: round(rawSegments.filter(({ speaker }) => speaker === id).reduce((sum, s) => sum + Math.max(0, s.end - s.start), 0), 1),
+        selfScore: score === null ? null : round(score, 3),
+        ...(labelByRaw?.has(id) ? { label: labelByRaw.get(id) } : {}),
+      };
+    }),
+  } satisfies MicDiarizationRecord;
+}
+
 // Real-world failure (2026-11-05_17-14): the sys tap recorded ~40 audible
 // chunks for a 50-minute call but whisper transcribed exactly one line and
 // the diarizer found 0 speakers — the call app was playing to an output
 // device other than the tapped default output, so the entire dialogue only
 // existed on the mic channel and landed under "Me". That session is otherwise
-// indistinguishable from a healthy one in the output, so surface it loudly.
+// indistinguishable from a healthy one in the output, so surface it loudly:
+// the warning, speakers.json, and — as the return value — a notice for the
+// top of transcript.md.
 export function warnSysChannelDead(
   session: Session,
   config: Config,
@@ -526,29 +574,30 @@ export function warnSysChannelDead(
   storedRecords: EntryRecord[],
   speakersRecord: Record<string, unknown>,
   warn: (msg: string) => void,
-): void {
-  if (session.mode !== "full") return;
+): string | null {
+  if (session.mode !== "full") return null;
 
   const sysRecords = storedRecords.filter((r) => r.source === "sys");
-  if (sysRecords.length < 10) return;
+  if (sysRecords.length < 10) return null;
   const audible = sysRecords.filter((r) => r.rmsDb >= config.sysRmsThresholdDb).length;
-  if (audible < 5) return;
+  if (audible < 5) return null;
 
   const textEntries = entries.filter((e) => e.source === "sys" && e.text).length;
-  if (textEntries >= 3) return;
+  if (textEntries >= 3) return null;
 
-  warn(
-    `System audio channel is effectively empty: ${sysRecords.length} chunks captured, ${audible} audible, ` +
+  const message =
+    `System audio channel was empty: ${sysRecords.length} chunks captured, ${audible} audible, ` +
     `but only ${textEntries} produced text. The call app is probably playing to a device other than the ` +
     `default output (the process tap follows the default output) — check the app's output device setting. ` +
-    `The transcript relies on mic-channel attribution for this meeting.`,
-  );
+    `Speech that reached only the microphone may be labelled "Me" or be missing.`;
+  warn(message);
   speakersRecord.sysHealth = {
     chunks: sysRecords.length,
     audible,
     textEntries,
     note: "sys channel captured audio but produced almost no text — likely a non-default output device",
   };
+  return message;
 }
 
 // Diarizes the mic channel. Historically this ran only when sys diarization
@@ -567,8 +616,12 @@ export function warnSysChannelDead(
 // `meet speakers enroll-self`. Mutates
 // `speakersRecord` in place with the same shape the sys path writes, so
 // `meet rename` / `meet speakers suggest` work on mic-derived speakers for
-// free. Fails open: any error leaves entries unmodified, mirrors
-// runDiarizationStep.
+// free. "Me" is claimed by evidence, not by default: a cluster is the user's
+// when its cosine to the self print clears speakerMatchThreshold, and also
+// when it lands within MIC_SELF_FAR_MARGIN under it while no cluster cleared
+// the threshold. Anything clearly further away is another speaker — a silent
+// user must not leave a whole conversation under "Me". Fails open: any error
+// leaves entries unmodified, mirrors runDiarizationStep.
 export async function runMicDiarizationStep(
   session: Session,
   config: Config,
@@ -608,13 +661,17 @@ export async function runMicDiarizationStep(
         await throttleHold(config, makeDeadline(config.gateBudgetMs), "mic diarization pass", { sensor });
       }
       const { segments: rawSegments, embeddings: rawEmbeddings } = await runDiarizer(config, wavPath);
-      if (rawSegments.length === 0) return none;
+      if (rawSegments.length === 0) {
+        recordMicDiarization(speakersRecord, "no-speech", undefined, rawSegments, new Map(), threshold);
+        return none;
+      }
 
       const rawIds = [...new Set(rawSegments.map((s) => s.speaker))];
       // Acquire before load (N7) — see applySpeakerRegistry's identical fix.
       const registryLocked = acquireRegistryLock(`finalize ${session.id}`);
       if (!registryLocked) {
         log("Registry busy (another speaker-registry write); skipping registry update");
+        recordMicDiarization(speakersRecord, "skipped", "registry busy", rawSegments, new Map(), threshold);
         return none;
       }
       const registry = loadRegistry(config.speakerRegistryPath);
@@ -622,29 +679,41 @@ export async function runMicDiarizationStep(
       const hasSelf = registry.speakers.some((s) => s.isSelf && s.backend === backend && !s.quarantined);
       if (!hasSelf) {
         warn('Mic diarization requires a self voiceprint. Run `meet speakers enroll-self`. Keeping mic labels as recorded.');
+        recordMicDiarization(speakersRecord, "skipped", "no self voiceprint", rawSegments, new Map(), threshold);
         return none;
       }
 
-      if (rawIds.length === 1) {
+      const scores = new Map(rawIds.map((rawId) => [rawId, selfScore(rawEmbeddings[rawId], registry, backend)] as const));
+      const selfRawIds = new Set(rawIds.filter((rawId) => (scores.get(rawId) ?? -Infinity) >= threshold));
+      const farRawIds = new Set(rawIds.filter((rawId) => {
+        const score = scores.get(rawId) ?? null;
+        return score !== null && score < threshold - MIC_SELF_FAR_MARGIN;
+      }));
+
+      if (rawIds.length === 1 && farRawIds.size === 0) {
         const emb = rawEmbeddings[rawIds[0]];
         const existing = emb ? matchSelf(emb, registry, threshold, backend) : null;
         if (existing) {
           existing.speaker.matchCount += 1;
           await saveRegistry(registry, config.speakerRegistryPath);
         }
+        recordMicDiarization(speakersRecord, "me", undefined, rawSegments, scores, threshold);
         return none;
       }
 
-      const selfRawIds = new Set<string>();
-      for (const rawId of rawIds) {
-        const emb = rawEmbeddings[rawId];
-        if (Array.isArray(emb) && emb.length > 0 && matchSelf(emb, registry, threshold, backend)) {
-          selfRawIds.add(rawId);
-        }
+      if (selfRawIds.size === 0 && farRawIds.size === 0) {
+        warn('Mic channel has multiple voices but none matched the enrolled self voice, keeping all mic entries as "Me"');
+        recordMicDiarization(speakersRecord, "me", undefined, rawSegments, scores, threshold);
+        return none;
       }
       if (selfRawIds.size === 0) {
-        warn("Mic channel has multiple voices but none matched the enrolled self voice, keeping all mic entries as \"Me\"");
-        return none;
+        // Nothing cleared the threshold: the voices left in the band under it
+        // (and the ones that cannot be judged) stay "Me", the rest are speakers.
+        for (const rawId of rawIds) if (!farRawIds.has(rawId)) selfRawIds.add(rawId);
+        warn(
+          `Mic channel has ${rawIds.length} voice${rawIds.length === 1 ? "" : "s"} but none matched the enrolled self voice: ` +
+          `${farRawIds.size} clearly unlike it labelled as speakers, ${selfRawIds.size} kept as "Me"`,
+        );
       }
 
       // Relabel: self ids -> "Me"; bleed clusters adopt the sys speaker they
@@ -665,6 +734,7 @@ export async function runMicDiarizationStep(
         voiceThreshold: threshold,
       });
       const rawToLabel = merge.labelByRaw;
+      recordMicDiarization(speakersRecord, "split", undefined, rawSegments, scores, threshold, rawToLabel);
       const relabeledSegments: DiarSegment[] = rawSegments.map((s) => ({ ...s, speaker: rawToLabel.get(s.speaker)! }));
       let micEntries = assignLabeledSpeakers(entries, relabeledSegments, offsets, config.diarizationMinOverlap);
 
@@ -1090,7 +1160,7 @@ export async function finalizeSession(
           );
         entries = echoOutcome.entries;
 
-        warnSysChannelDead(session, config, entries, storedRecords, speakersRecord, warn);
+        const sysChannelNotice = warnSysChannelDead(session, config, entries, storedRecords, speakersRecord, warn);
 
         const talkTimeDiarSegments = micOutcome.micDiarSegments.length > 0
           ? [...segments, ...micOutcome.micDiarSegments]
@@ -1146,7 +1216,18 @@ export async function finalizeSession(
         if (captureTiming.size > 0 || droppedEchoKeys.size > 0 || entries.some((entry) => entry.chunkSpan)) {
           await writeAtomic(finalEntriesPath, JSON.stringify({ entries, droppedEchoKeys: [...droppedEchoKeys] }));
         }
-        await rewriteMarkdown(session.outputFile, session.title, session.startedAt, entries, talkTime);
+        await rewriteMarkdown(session.outputFile, session.title, session.startedAt, entries, talkTime, sysChannelNotice);
+
+        // Fire-and-forget: the notice is already in the transcript, and a
+        // failed osascript must not fail the finalize. Timely where the log
+        // line is not — the missetting otherwise ruins every following call.
+        if (sysChannelNotice && config.sysChannelNotify) {
+          void sendPlainNotification(
+            "meet — system audio channel was empty",
+            "Other participants may be labelled \"Me\" or missing. Check the call app's output device setting.",
+            config.attentionSound,
+          ).catch(() => {});
+        }
 
         // Post-finalize note: stamp summary.md (if present) so the reader knows
         // the draft used live Me/Others labels while transcript.md got Speaker N.

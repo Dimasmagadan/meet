@@ -129,6 +129,19 @@ describe("assembleMarkdown", () => {
     assert.ok(md.startsWith("# Empty"));
   });
 
+  // The empty-system-channel warning must be read before the first line, not
+  // discovered at the bottom of a transcript whose labels it explains.
+  it("puts a notice right under the title, ahead of the first line", () => {
+    const entries: TranscriptEntry[] = [{ source: "mic", chunkIndex: 1, timestamp: "14:30:00", text: "Привет" }];
+    const startedAt = "2026-05-13T14:30:00.000Z";
+    const header = makeHeader("Test", startedAt);
+    const line = "**[14:30:00] Me:** Привет\n";
+    assert.equal(assembleMarkdown("Test", startedAt, entries, undefined, "System audio channel was empty"), `${header}> ⚠ System audio channel was empty\n\n${line}`);
+    for (const noNotice of [undefined, null, ""]) {
+      assert.equal(assembleMarkdown("Test", startedAt, entries, undefined, noNotice), header + line);
+    }
+  });
+
   it("renders diarized speaker labels for sys entries", () => {
     const entries: TranscriptEntry[] = [
       { source: "sys", chunkIndex: 1, timestamp: "14:30:00", text: "Первый", speaker: "Speaker 1" },

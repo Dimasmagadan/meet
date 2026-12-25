@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildBaseResults, mergeRecoveryEntries, runDiarizationStep, runMicDiarizationStep, applyLabelOverridesToTalkTime, filterStoredEntriesByAudio, finalizeSession, deriveMicSegmented, createDebouncedProgressWriter } from "./finalize.js";
+import { buildBaseResults, mergeRecoveryEntries, runDiarizationStep, runMicDiarizationStep, applyLabelOverridesToTalkTime, filterStoredEntriesByAudio, finalizeSession, deriveMicSegmented, createDebouncedProgressWriter, warnSysChannelDead, type MicDiarizationRecord } from "./finalize.js";
 import { entriesFromSession, formatRecordingTimestamp } from "./assembler.js";
 import { computeTalkTime } from "./talk-time.js";
 import { setSessionsDirForTest } from "./locks.js";
@@ -443,6 +443,122 @@ test("runMicDiarizationStep", async (t) => {
     }
   });
 
+  // Unit vectors at a chosen cosine to the enrolled print (the uniform 1/16
+  // vector): that much along the print, the rest along a basis vector made
+  // orthogonal to it.
+  const selfPrint = new Array<number>(256).fill(0.0625);
+  const voiceAt = (cosine: number, axis: number): number[] => {
+    const rest = Math.sqrt(1 - cosine * cosine) / Math.sqrt(255 / 256);
+    return selfPrint.map((_, i) => cosine / 16 + (i === axis ? rest * (255 / 256) : -rest / 256));
+  };
+  const runWithSelf = async (
+    segments: Array<{ start: number; end: number; speaker: string }>,
+    embeddings: Record<string, number[]>,
+    micEntries: TranscriptEntry[],
+  ) => {
+    const sessionDir = mkdtempSync(join(tmpdir(), "meet-test-mic-diarize-"));
+    setSessionsDirForTest(sessionDir);
+    try {
+      const analysisBin = join(sessionDir, "AudioAnalysis");
+      const speakerRegistryPath = join(sessionDir, "speakers-registry.json");
+      const config = { ...enabledConfig, analysisBin, speakerRegistryPath, lowerProcessPriority: false, gateHeavyPasses: false };
+      writeFileSync(analysisBin, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ segments, embeddings })}'\n`, { mode: 0o755 });
+      writeFileSync(join(sessionDir, "mic-001.wav"), makeSineWav(440, 64000, 16000, 0.9));
+      const registry = loadRegistry(speakerRegistryPath);
+      registerSpeaker(selfPrint, "<enroll-self>", registry, "diarizer-manager", undefined, true);
+      await saveRegistry(registry, speakerRegistryPath);
+
+      const warnings: string[] = [];
+      const speakersRecord: Record<string, unknown> = {};
+      const result = await runMicDiarizationStep(makeSession(sessionDir), config, micEntries, [], new Map(), speakersRecord, (m) => warnings.push(m), noop);
+      return { result, speakersRecord, warnings };
+    } finally {
+      setSessionsDirForTest(null);
+      rmSync(sessionDir, { recursive: true, force: true });
+    }
+  };
+  type DiarizerOutput = [segments: Array<{ start: number; end: number; speaker: string }>, embeddings: Record<string, number[]>];
+  const twoVoices = (first: number[], second: number[]): DiarizerOutput => (
+    [[{ start: 0, end: 2, speaker: "1" }, { start: 2, end: 4, speaker: "2" }], { "1": first, "2": second }]
+  );
+  const spanEntries: TranscriptEntry[] = [
+    { source: "mic", chunkIndex: 1, timestamp: "14:30:00", text: "first voice", chunkSpan: { fromMs: 0, toMs: 2000 } },
+    { source: "mic", chunkIndex: 1, timestamp: "14:30:02", text: "second voice", chunkSpan: { fromMs: 2000, toMs: 4000 } },
+  ];
+
+  // Real-world signature (six meetings, 2026-11-16 → 2026-12-01): the sys tap
+  // was dead, the user stayed silent, and every line of a multi-voice
+  // conversation came out under "Me" with nothing recorded to explain it.
+  await t.test("labels every voice as a speaker when none is the enrolled self voice", async () => {
+    const { result, speakersRecord, warnings } = await runWithSelf(
+      ...twoVoices(voiceAt(0.1, 0), voiceAt(0.1, 1)),
+      spanEntries,
+    );
+    assert.deepStrictEqual(result.entries.map(({ speaker }) => speaker), ["Speaker 1", "Speaker 2"]);
+    assert.deepStrictEqual(result.micDiarSegments.map(({ speaker }) => speaker), ["Speaker 1", "Speaker 2"]);
+    assert.deepStrictEqual(speakersRecord.diarization, { ok: true, speakerCount: 2 });
+    assert.match(warnings.join("\n"), /2 voices but none matched the enrolled self voice: 2 clearly unlike it labelled as speakers, 0 kept as "Me"/);
+    assert.deepStrictEqual(speakersRecord.micDiarization, {
+      outcome: "split",
+      selfThreshold: 0.75,
+      farBelow: 0.5,
+      clusters: [
+        { id: "1", seconds: 2, selfScore: 0.1, label: "Speaker 1" },
+        { id: "2", seconds: 2, selfScore: 0.1, label: "Speaker 2" },
+      ],
+    } satisfies MicDiarizationRecord);
+  });
+
+  await t.test("labels a lone voice clearly unlike the enrolled one as a speaker", async () => {
+    const narrator: TranscriptEntry[] = [{ source: "mic", chunkIndex: 1, timestamp: "14:30:00", text: "narrator", chunkSpan: { fromMs: 0, toMs: 4000 } }];
+    const { result, speakersRecord, warnings } = await runWithSelf([{ start: 0, end: 4, speaker: "1" }], { "1": voiceAt(0.1, 0) }, narrator);
+    assert.deepStrictEqual(result.entries.map(({ speaker }) => speaker), ["Speaker 1"]);
+    assert.deepStrictEqual(speakersRecord.diarization, { ok: true, speakerCount: 1 });
+    assert.match(warnings.join("\n"), /1 voice but none matched the enrolled self voice: 1 clearly unlike it labelled as speakers, 0 kept as "Me"/);
+    assert.deepStrictEqual((speakersRecord.micDiarization as MicDiarizationRecord).clusters, [
+      { id: "1", seconds: 4, selfScore: 0.1, label: "Speaker 1" },
+    ]);
+  });
+
+  // The band under the threshold keeps "Me": audio degraded enough to pull the
+  // user's own cosine under speakerMatchThreshold must not turn them into "Speaker N".
+  await t.test("keeps a voice close to the enrolled one as Me while the others become speakers", async () => {
+    const { result, speakersRecord, warnings } = await runWithSelf(
+      ...twoVoices(voiceAt(0.1, 0), voiceAt(0.6, 1)),
+      spanEntries,
+    );
+    assert.deepStrictEqual(result.entries.map(({ speaker }) => speaker), ["Speaker 1", "Me"]);
+    assert.match(warnings.join("\n"), /1 clearly unlike it labelled as speakers, 1 kept as "Me"/);
+    assert.deepStrictEqual((speakersRecord.micDiarization as MicDiarizationRecord).clusters.map(({ selfScore, label }) => [selfScore, label]), [[0.1, "Speaker 1"], [0.6, "Me"]]);
+  });
+
+  await t.test("keeps everything as Me when no voice is clearly unlike the enrolled one", async () => {
+    const { result, speakersRecord, warnings } = await runWithSelf(
+      ...twoVoices(voiceAt(0.6, 0), voiceAt(0.65, 1)),
+      spanEntries,
+    );
+    assert.deepStrictEqual(result.entries, spanEntries);
+    assert.match(warnings.join("\n"), /keeping all mic entries as "Me"/);
+    assert.equal((speakersRecord.micDiarization as MicDiarizationRecord).outcome, "me");
+  });
+
+  await t.test("records no-speech when the diarizer finds nothing on the mic", async () => {
+    const { result, speakersRecord } = await runWithSelf([], {}, spanEntries);
+    assert.deepStrictEqual(result.entries, spanEntries);
+    assert.deepStrictEqual(speakersRecord.micDiarization, { outcome: "no-speech", selfThreshold: 0.75, farBelow: 0.5, clusters: [] });
+  });
+
+  // Unchanged: once a cluster clears the threshold, every other cluster is
+  // another speaker — the user is already accounted for.
+  await t.test("a near voice still becomes a speaker once another voice matched the self print", async () => {
+    const { result, speakersRecord } = await runWithSelf(
+      ...twoVoices(voiceAt(0.9, 3), voiceAt(0.6, 1)),
+      spanEntries,
+    );
+    assert.deepStrictEqual(result.entries.map(({ speaker }) => speaker), ["Me", "Speaker 1"]);
+    assert.equal((speakersRecord.micDiarization as MicDiarizationRecord).outcome, "split");
+  });
+
   await t.test("skips when micDiarizationEnabled is off (the default)", async () => {
     const sessionDir = mkdtempSync(join(tmpdir(), "meet-test-mic-diarize-"));
     try {
@@ -511,6 +627,124 @@ test("runMicDiarizationStep", async (t) => {
       rmSync(sessionDir, { recursive: true, force: true });
     }
   });
+});
+
+test("warnSysChannelDead", async (t) => {
+  const makeSession = (mode: "full" | "mic"): Session => ({
+    id: "test-session",
+    title: "Test",
+    mode,
+    startedAt: "2026-05-13T14:30:00.000Z",
+    chunkDurationSeconds: 30,
+    sessionDir: "/tmp/meet-test-sys-dead",
+    outputFile: "/tmp/meet-test-sys-dead/transcript.md",
+    capturePid: null,
+    status: "stopped",
+    processedChunks: [],
+    lastError: null,
+    autoStopReason: null,
+    latestProcessedOffsetSeconds: 0,
+    lastMeaningfulTextAtOffsetSeconds: null,
+    hasMeaningfulText: true,
+    tags: [],
+  });
+  const sysChunks = (count: number, rmsDb = -30): EntryRecord[] => Array.from({ length: count }, (_, i) => (
+    { source: "sys", index: i + 1, timestamp: "14:30:00", text: "", rmsDb }
+  ));
+  const micEntry: TranscriptEntry = { source: "mic", chunkIndex: 1, timestamp: "14:30:00", text: "hello" };
+  const noop = () => {};
+
+  await t.test("returns the transcript notice, warns with the same text and records sysHealth", () => {
+    const warnings: string[] = [];
+    const speakersRecord: Record<string, unknown> = {};
+    const notice = warnSysChannelDead(makeSession("full"), DEFAULT_CONFIG, [micEntry], sysChunks(30), speakersRecord, (m) => warnings.push(m));
+
+    assert.match(notice ?? "", /^System audio channel was empty: 30 chunks captured, 30 audible, but only 0 produced text\. /);
+    assert.match(notice ?? "", /may be labelled "Me" or be missing\.$/);
+    assert.deepStrictEqual(warnings, [notice]);
+    assert.deepStrictEqual(speakersRecord.sysHealth, {
+      chunks: 30,
+      audible: 30,
+      textEntries: 0,
+      note: "sys channel captured audio but produced almost no text — likely a non-default output device",
+    });
+  });
+
+  await t.test("stays silent for a healthy channel, a mic-only session, a short or an inaudible capture", () => {
+    const speakersRecord: Record<string, unknown> = {};
+    const sysText: TranscriptEntry[] = [1, 2, 3].map((i) => ({ source: "sys", chunkIndex: i, timestamp: "14:30:00", text: "remote speech" }));
+
+    assert.equal(warnSysChannelDead(makeSession("full"), DEFAULT_CONFIG, [micEntry, ...sysText], sysChunks(30), speakersRecord, noop), null);
+    assert.equal(warnSysChannelDead(makeSession("mic"), DEFAULT_CONFIG, [micEntry], sysChunks(30), speakersRecord, noop), null);
+    assert.equal(warnSysChannelDead(makeSession("full"), DEFAULT_CONFIG, [micEntry], sysChunks(9), speakersRecord, noop), null);
+    assert.equal(warnSysChannelDead(makeSession("full"), DEFAULT_CONFIG, [micEntry], sysChunks(30, -90), speakersRecord, noop), null);
+    assert.equal("sysHealth" in speakersRecord, false);
+  });
+});
+
+// The warning used to live only in the finalize log: someone opening an
+// all-"Me" transcript later had no way to learn why. It now opens the file.
+test("finalize puts the empty-system-channel notice at the top of the transcript", async () => {
+  const savedHome = process.env.HOME;
+  const tempHome = mkdtempSync(join(tmpdir(), "meet-finalize-home-"));
+  process.env.HOME = tempHome;
+  const dir = mkdtempSync(join(tmpdir(), "meet-finalize-sysdead-"));
+  const meetingDir = mkdtempSync(join(tmpdir(), "meet-finalize-meeting-"));
+  try {
+    mkdirSync(join(tempHome, ".meet"));
+    writeFileSync(join(tempHome, ".meet", "config.json"), JSON.stringify({
+      finalRetranscribe: false, diarizationEnabled: false, parakeetComparePass: false,
+      gateHeavyPasses: false, lowerProcessPriority: false, sysChannelNotify: false,
+    }));
+    const records: EntryRecord[] = [
+      ...Array.from({ length: 12 }, (_, i): EntryRecord => ({ source: "sys", index: i + 1, timestamp: "14:30:00", text: "", rmsDb: -30 })),
+      { source: "mic", index: 1, timestamp: "14:30:00", text: "speech that only reached the mic", rmsDb: -30 },
+    ];
+    for (const { source, index } of records) {
+      writeFileSync(join(dir, `${source}-${String(index).padStart(3, "0")}.wav`), makeSineWav(440, 16000, 16000, 0.9));
+    }
+    await writeAtomic(join(dir, "entries.jsonl"), records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const session: Session = {
+      id: "test-sys-dead",
+      title: "Sys Dead",
+      mode: "full",
+      startedAt: "2026-05-13T14:30:00.000Z",
+      chunkDurationSeconds: 30,
+      sessionDir: dir,
+      outputFile: join(meetingDir, "transcript.md"),
+      capturePid: null,
+      status: "stopped",
+      processedChunks: records.map(({ source, index }) => ({ source, index, wav: `${source}-${String(index).padStart(3, "0")}.wav`, status: "done" })),
+      lastError: null,
+      autoStopReason: null,
+      latestProcessedOffsetSeconds: 0,
+      lastMeaningfulTextAtOffsetSeconds: null,
+      hasMeaningfulText: true,
+      tags: [],
+    };
+    await writeAtomic(join(dir, "session.json"), JSON.stringify(session, null, 2));
+
+    const result = await finalizeSession(dir, { foreground: true, pauseForActiveRecording: false });
+
+    assert.ok(
+      result.warnings.some((w) => w.startsWith("System audio channel was empty")),
+      `expected the empty-channel warning, got: ${JSON.stringify(result.warnings)}`,
+    );
+    const transcript = readFileSync(join(meetingDir, "transcript.md"), "utf-8");
+    const lines = transcript.split("\n");
+    assert.ok(lines[0].startsWith("# Sys Dead — "), `expected the title first, got: ${JSON.stringify(lines[0])}`);
+    assert.ok(
+      lines[2].startsWith("> ⚠ System audio channel was empty: 12 chunks captured, 12 audible, but only 0 produced text. "),
+      `the notice should sit right under the title, got: ${JSON.stringify(lines.slice(0, 4))}`,
+    );
+    assert.match(transcript, /\n\n\*\*\[\d{2}:\d{2}:\d{2}\] Me:\*\* speech that only reached the mic\n/);
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(meetingDir, { recursive: true, force: true });
+    rmSync(tempHome, { recursive: true, force: true });
+  }
 });
 
 test("appendPostFinalizeNote", async (t) => {

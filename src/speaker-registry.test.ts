@@ -9,6 +9,7 @@ import {
   cosineSimilarity,
   matchSpeaker,
   matchSelf,
+  selfScore,
   matchSpeakerRanked,
   registerSpeaker,
   applyRegistryToSpeakers,
@@ -173,6 +174,47 @@ describe("matchSelf", () => {
       ],
     };
     assert.equal(matchSelf(v, registry, 0.5, "diarizer-manager"), null);
+  });
+});
+
+describe("selfScore", () => {
+  const self = normalize(vec(1));
+  const withSelf = (): SpeakerRegistry => ({
+    version: 1,
+    speakers: [
+      { id: "regular", name: null, embedding: normalize(vec(2)), backend: "diarizer-manager", createdAt: "x", sourceMeetingId: "m0", matchCount: 0 },
+      { id: "self", name: null, embedding: self, isSelf: true, backend: "diarizer-manager", createdAt: "x", sourceMeetingId: "m0", matchCount: 0 },
+    ],
+  });
+
+  it("returns the cosine to the self print even when it is far below any match threshold", () => {
+    const registry = withSelf();
+    // The print plus an orthogonal component, sized for a chosen cosine.
+    const orthogonal = normalize(self.map((x, i) => (i === 0 ? 1 : 0) - self[0] * x));
+    const nearButUnder = normalize(self.map((x, i) => x + (4 / 3) * orthogonal[i]));
+    assert.equal(matchSelf(nearButUnder, registry, 0.75, "diarizer-manager"), null);
+    const score = selfScore(nearButUnder, registry, "diarizer-manager");
+    assert.ok(score !== null && Math.abs(score - 0.6) < 1e-9);
+
+    const far = normalize(self.map((x, i) => x + 9 * orthogonal[i]));
+    assert.ok(Math.abs((selfScore(far, registry, "diarizer-manager") ?? NaN) - cosineSimilarity(far, self)) < 1e-9);
+  });
+
+  it("ignores regular entries that sit closer to the cluster than the self print does", () => {
+    const registry = withSelf();
+    const nearRegular = normalize(vec(2).map((x) => x + 0.01));
+    const score = selfScore(nearRegular, registry, "diarizer-manager");
+    assert.ok(score !== null && Math.abs(score - cosineSimilarity(nearRegular, self)) < 1e-9);
+  });
+
+  it("is null for an unusable embedding, no self print, another backend or a quarantined self", () => {
+    const registry = withSelf();
+    assert.equal(selfScore(undefined, registry, "diarizer-manager"), null);
+    assert.equal(selfScore([0.1, 0.2], registry, "diarizer-manager"), null);
+    assert.equal(selfScore(self, emptyRegistry(), "diarizer-manager"), null);
+    assert.equal(selfScore(self, registry, "vbx-offline"), null);
+    registry.speakers[1].quarantined = true;
+    assert.equal(selfScore(self, registry, "diarizer-manager"), null);
   });
 });
 

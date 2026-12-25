@@ -43,7 +43,7 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 - **Source labels** — live, mic is `Me` and system audio is `Others`; no diarization needed.
 - **Speaker diarization** — on the final pass, system audio is concatenated and run through FluidAudio's diarizer to relabel entries as `Speaker 1`, `Speaker 2`… by first appearance. Writes `speakers.json`.
 - **Mic echo attribution** — timed mic utterances are checked separately on the capture clock, including across chunk boundaries. A remote voice match is dropped when overlapping system speech contains the same words, or labeled with the remote speaker when the mic has the only copy. An enrolled self print (`meet speakers enroll-self`) protects your voice from relabeling. This pass runs when mic diarization did not split the channel.
-- **Mic-channel diarization** (`micDiarizationEnabled`, opt-in) — separates `Me` (self print) and other voices in microphone audio. On speaker calls, Meet matches leaked voices to system speakers by voiceprint first and by overlapping speech on the capture clock second. This handles pauses and different chunk numbers across channels. A local guest receives a separate `Speaker N` label. Record your voice with `meet speakers enroll-self` before enabling.
+- **Mic-channel diarization** (`micDiarizationEnabled`, opt-in) — separates `Me` (self print) and other voices in microphone audio. On speaker calls, Meet matches leaked voices to system speakers by voiceprint first and by overlapping speech on the capture clock second. This handles pauses and different chunk numbers across channels. A local guest receives a separate `Speaker N` label. When nobody sounds like you — you stayed silent, or the call never reached this Mac — voices clearly unlike your enrolled voice still get speaker labels instead of `Me`; voices close to it keep `Me`, so bad audio cannot rename you. The decision (voices found, their score against yours, resulting labels) is recorded in `speakers.json` under `micDiarization`. Record your voice with `meet speakers enroll-self` before enabling.
 - **Speaker rename** — `meet rename <dir> "Speaker 1" "Женя"` patches the label across `transcript*.md`, `index.md`, and `speakers.json` (idempotent).
 - **Cross-session speaker registry** (opt-in, biometric) — stores voice embeddings and matches known voices across meetings. Samples below the final match threshold create separate unnamed entries. Confirmed duplicates can be joined with `meet speakers merge`.
 - **Live speaker labels** (needs the registry) — during recording, each transcribed chunk gets an on-device voiceprint (`AudioAnalysis embed`, ~0.3 s on the ANE). A clear match at or above the configured threshold can show the person's name in the live transcript and notch panel. A near match below the threshold can reuse an anonymous `Speaker N` label. The live pass reads the registry and the final pass assigns the final labels.
@@ -106,6 +106,7 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 - **System-pressure gates** — heavy passes back off under load; the **live path stays un-gated** so recording never stalls.
 - **Process priority** — whisper-cli + AudioAnalysis spawn under `taskpolicy -c utility` so audio capture keeps priority.
 - **Live queue lag visibility** — the status line turns yellow when transcription backs up (~2 min). Visibility only — no chunk dropping.
+- **Empty system-audio warning** — when a call's audio never reaches the system channel (the app playing to a non-default output), the finalized transcript opens with a notice that participants may be labelled "Me" or be missing, and a macOS notification arrives after finalization (`sysChannelNotify`).
 <!-- /FEATURES:reliability -->
 
 <!-- FEATURES:cli-reference -->
@@ -175,7 +176,7 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 | `silenceGate` | `true` | Silence gating |
 | `diarizationEnabled` | `true` | Speaker diarization |
 | `diarizationMinOverlap` | `0.3` | Diarization fallback threshold |
-| `micDiarizationEnabled` | `false` | Diarize the mic channel too — splits multi-voice mic recordings (in-person calls) into Me/Speaker N and folds leaked remote speech into the sys speakers' labels on speaker calls; needs `meet speakers enroll-self` |
+| `micDiarizationEnabled` | `false` | Diarize the mic channel too — splits multi-voice mic recordings (in-person calls) into Me/Speaker N and folds leaked remote speech into the sys speakers' labels on speaker calls; needs `meet speakers enroll-self`. With no match to your voice, voices scoring more than 0.25 below `speakerMatchThreshold` against it become speakers |
 | `parakeetComparePass` | `true` | Parakeet A/B pass |
 | `diarizationAbPass` | `false` | Diarizer A/B (opt-in) |
 | `opencodeIndexPass` | `false` | `index.md` generation (opt-in) |
@@ -187,6 +188,7 @@ description: Every feature in meet — dual-channel capture, local whisper.cpp t
 | `micEchoCoverageThreshold` | `0.75` | Share of its words a cross-channel echo copy must repeat, in order, to be dropped. Of two overlapping copies the fuller one stays. Raise toward `1` to keep more near-duplicates. |
 | `micEchoMatchThreshold` | `0.7` | Mic echo attribution match threshold |
 | `attentionAlerts` | `true` | Live trigger-word alerts |
+| `sysChannelNotify` | `true` | macOS notification when finalization finds the system audio channel effectively empty (the transcript notice is written regardless) |
 | `summaryEnabled` | `true` | Live extractive summary |
 | `gateHeavyPasses` | `true` | System-pressure gates |
 | `gateWhileRecording` | `true` | Pause heavy passes while a recording is active |

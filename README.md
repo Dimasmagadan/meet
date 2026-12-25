@@ -11,6 +11,7 @@ Local meeting transcription for macOS (Apple Silicon). Records mic + system audi
 - **Local transcription** — whisper.cpp with Metal GPU acceleration, no internet required
 - **Speaker diarization** — system audio labeled "Speaker 1", "Speaker 2", ... on the final pass (falls back to "Others" if diarization is off/unavailable); mic is always "Me"
 - **Mic echo attribution** — each timed mic utterance is checked separately. A remote voice match is dropped when overlapping system audio already contains the same words, or relabeled to the remote speaker when the mic has the only copy.
+- **Mic-channel diarization** (optional) — with your voice enrolled (`meet speakers enroll-self`), microphone audio holding several voices is split into `Me` and `Speaker N`. If nobody on the recording sounds like you (you stayed silent), voices clearly unlike yours still get speaker labels instead of `Me`.
 - **Live speaker labels** — with the cross-session registry enabled, each chunk is matched against known voices during recording (~0.3 s on-device per chunk). A person's name appears when the match reaches the configured threshold and clears the ambiguity check.
 - **Speaker rename** — `meet rename` swaps a diarized label for a real name across a finished meeting's output
 - **Talk-time stats** — per-speaker duration/percentage footer on every finalized transcript
@@ -211,6 +212,14 @@ During recording, system audio is labeled "Others" (source-based). On the final 
 
 If diarization is disabled, fails, or the session is mic-only, entries stay "Others" and Talk Time falls back to chunk-counting.
 
+When the system-audio channel stays effectively empty across a recording — typically the call app playing to a device other than the default output — the finalized transcript opens with a notice right under the title:
+
+```markdown
+> ⚠ System audio channel was empty: 30 chunks captured, 30 audible, but only 0 produced text. The call app is probably playing to a device other than the default output (the process tap follows the default output) — check the app's output device setting. Speech that reached only the microphone may be labelled "Me" or be missing.
+```
+
+A macOS notification with the same warning is sent when finalization finishes (`sysChannelNotify`).
+
 ### Speaker rename
 
 `Speaker N` labels are per-session — rename them to real names once diarization is done and the meeting has been finalized:
@@ -285,7 +294,7 @@ Config file: `~/.meet/config.json` (written by `meet model`, read with defaults 
 | `vocabularyReload` | `true` | Hot-reload the vocabulary file on change |
 | `diarizationEnabled` | `true` | Speaker diarization on the final pass |
 | `diarizationMinOverlap` | `0.3` | Below this chunk-overlap ratio, a sys entry stays "Others" |
-| `micDiarizationEnabled` | `false` | Diarize the mic channel into Me/Speaker N. Match leaked remote speech by voiceprint or by overlapping speech on the capture clock. Requires `meet speakers enroll-self`. |
+| `micDiarizationEnabled` | `false` | Diarize the mic channel into Me/Speaker N. Match leaked remote speech by voiceprint or by overlapping speech on the capture clock. Requires `meet speakers enroll-self`. When no voice matches yours, voices scoring more than 0.25 below `speakerMatchThreshold` against it become speakers; closer ones stay `Me`. |
 | `diarizationAbPass` | `false` | Run an opt-in offline-VBx diarizer A/B pass after the primary diarization, writing `diarization-ab-report.json` |
 | `analysisBin` | resolved like `captureBin` | Path to the `AudioAnalysis` binary |
 | `parakeetComparePass` | `true` | Run the Parakeet A/B pass after finalize |
@@ -301,6 +310,7 @@ Config file: `~/.meet/config.json` (written by `meet model`, read with defaults 
 | `attentionCooldownSeconds` | `60` | Min seconds between alerts |
 | `attentionRecapEntries` | `3` | Transcript entries shown in attention recap |
 | `attentionSound` | `Glass` | macOS notification sound name |
+| `sysChannelNotify` | `true` | macOS notification when finalization finds the system audio channel effectively empty. The notice at the top of `transcript.md` is written regardless. |
 | `summaryEnabled` | `true` | Master switch for live extractive summary |
 | `summaryIntervalChunks` | `8` | Run summarizer every N chunks (~4 min at 30s) |
 | `summaryTopN` | `5` | Key points per window |

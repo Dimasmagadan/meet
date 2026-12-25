@@ -268,6 +268,25 @@ export function matchSelf(
   return null;
 }
 
+// Best cosine against the enrolled self prints with no threshold applied —
+// null when the embedding is unusable or nothing is enrolled. The mic split
+// (finalize.ts) needs the score itself: with no cluster clearing the threshold,
+// a cluster far under it is another speaker and one near it stays "Me".
+export function selfScore(
+  emb: number[] | undefined,
+  registry: SpeakerRegistry,
+  backend: SpeakerBackend,
+): number | null {
+  if (!isValidEmbedding(emb)) return null;
+  let best: number | null = null;
+  for (const s of registry.speakers) {
+    if (s.quarantined || !s.isSelf || s.backend !== backend) continue;
+    const score = bestCosineAgainstSpeaker(emb, s);
+    if (best === null || score > best) best = score;
+  }
+  return best;
+}
+
 export function registerSpeaker(
   emb: number[],
   meetingId: string,

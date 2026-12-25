@@ -119,6 +119,11 @@ export interface Config {
   attentionCooldownSeconds: number;
   attentionRecapEntries: number;
   attentionSound: string;
+  // macOS notification when finalization finds the system-audio channel
+  // effectively empty (the call app playing to a non-default output). The
+  // same missetting then silently ruins every following call, and the log
+  // warning is easy to miss. The notice in transcript.md is unconditional.
+  sysChannelNotify: boolean;
   summaryEnabled: boolean;
   summaryIntervalChunks: number;
   summaryTopN: number;
@@ -153,11 +158,15 @@ export interface Config {
   // pooled-vs-pooled comparisons, hence a dedicated threshold below
   // speakerMatchThreshold.
   liveSpeakerMatchThreshold: number;
-  // Diarizes the mic channel too, but only when sys diarization found nobody
-  // (the phone-call signature: a call that never went through this Mac lands
-  // entirely on mic). Splits mic clusters into "Me" vs "Speaker N" using the
-  // speaker registry's isSelf-flagged voiceprint. Opt-in: an extra CoreML pass
-  // per meeting, same convention as diarizationAbPass.
+  // Diarizes the mic channel. A call that never went through this Mac (a
+  // phone on speaker) lands entirely on mic, and a no-headset call carries the
+  // remote party's bleed beside the user's voice; whole-chunk attribution
+  // cannot split either. Splits mic clusters into "Me" vs "Speaker N" using
+  // the speaker registry's isSelf-flagged voiceprint: a cluster clears
+  // speakerMatchThreshold against it to be "Me", and when nothing clears the
+  // threshold only clusters far under it (MIC_SELF_FAR_MARGIN, finalize.ts)
+  // become speakers. Opt-in: an extra CoreML pass per meeting, same
+  // convention as diarizationAbPass.
   micDiarizationEnabled: boolean;
   // Mic-channel echo attribution (src/mic-echo.ts): without a headset the
   // remote party's voice leaks through the speakers into the mic and is
@@ -282,6 +291,7 @@ export const DEFAULT_CONFIG: Config = {
   attentionCooldownSeconds: 60,
   attentionRecapEntries: 3,
   attentionSound: "Glass",
+  sysChannelNotify: true,
   summaryEnabled: true,
   summaryIntervalChunks: 8,
   summaryTopN: 5,

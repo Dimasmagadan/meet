@@ -127,8 +127,12 @@ export async function appendEntry(filePath: string, entry: TranscriptEntry): Pro
   await appendFile(filePath, line);
 }
 
-export function assembleMarkdown(title: string, startedAt: string, entries: TranscriptEntry[], talkTime?: TalkTimeStats): string {
+// A notice (e.g. the empty system-audio channel warning) goes right under the
+// title, ahead of the first line: the reader opening the file later must see
+// why the labels look wrong before reading them.
+export function assembleMarkdown(title: string, startedAt: string, entries: TranscriptEntry[], talkTime?: TalkTimeStats, notice?: string | null): string {
   const lines: string[] = [makeHeader(title, startedAt)];
+  if (notice) lines.push(`> ⚠ ${notice}\n\n`);
 
   for (const entry of entries) {
     lines.push(formatEntry(entry));
@@ -185,7 +189,7 @@ export function transcriptEntriesToMap(entries: TranscriptEntry[]): Map<string, 
   return map;
 }
 
-export async function rewriteMarkdown(filePath: string, title: string, startedAt: string, entries: TranscriptEntry[], talkTime?: TalkTimeStats): Promise<void> {
-  const markdown = assembleMarkdown(title, startedAt, entries, talkTime);
+export async function rewriteMarkdown(filePath: string, title: string, startedAt: string, entries: TranscriptEntry[], talkTime?: TalkTimeStats, notice?: string | null): Promise<void> {
+  const markdown = assembleMarkdown(title, startedAt, entries, talkTime, notice);
   await writeAtomic(filePath, markdown);
 }
