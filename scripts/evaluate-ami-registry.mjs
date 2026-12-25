@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { LiveSpeakerLabeler, runEmbedder } from "../dist/live-speakers.js";
@@ -80,12 +81,12 @@ function record(counts, expected, actual) {
   else counts[actual === expected ? "correct" : "wrongKnown"]++;
 }
 
-function evaluate(enrollment, meetings) {
+export function evaluateRegistryThresholds(enrollment, meetings, { hideEnrolledVoices = true } = {}) {
   return thresholds.map((threshold) => {
     const live = counters();
     const final = counters();
     for (const [meeting, probes] of meetings) {
-      for (const excluded of [undefined, ...probes.map(({ speaker }) => speaker)]) {
+      for (const excluded of hideEnrolledVoices ? [undefined, ...probes.map(({ speaker }) => speaker)] : [undefined]) {
         const registry = makeRegistry(enrollment, excluded);
         const enrolled = new Set(registry.speakers.map(({ id }) => id));
         const embeddings = new Map(probes.map(({ speaker, embedding }) => [speaker, embedding]));
@@ -131,23 +132,25 @@ async function main(inputDir) {
     console.log(JSON.stringify({
       enrollment: enroll.map(stripEmbedding),
       probes: probeScores,
-      thresholds: evaluate(enroll, probes),
+      thresholds: evaluateRegistryThresholds(enroll, probes),
     }, null, 2));
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
 }
 
-const args = process.argv.slice(2);
-if (args.length !== 1 || args[0] === "--help") {
-  const help = args.length === 1;
-  (help ? console.log : console.error)("Usage: node scripts/evaluate-ami-registry.mjs <AMI-input-directory>");
-  process.exitCode = help ? 0 : 1;
-} else {
-  try {
-    await main(resolve(args[0]));
-  } catch (error) {
-    console.error(error.message);
-    process.exitCode = 1;
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  const args = process.argv.slice(2);
+  if (args.length !== 1 || args[0] === "--help") {
+    const help = args.length === 1;
+    (help ? console.log : console.error)("Usage: node scripts/evaluate-ami-registry.mjs <AMI-input-directory>");
+    process.exitCode = help ? 0 : 1;
+  } else {
+    try {
+      await main(resolve(args[0]));
+    } catch (error) {
+      console.error(error.message);
+      process.exitCode = 1;
+    }
   }
 }

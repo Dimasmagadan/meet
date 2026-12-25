@@ -8,19 +8,20 @@ async function fetchPublic(url) {
   return response;
 }
 
-async function prepare(outputDir) {
+async function prepare(outputDir, holdout) {
   const dataset = "bonlime/golos-test";
   const groups = ["crowd", "farfield"];
   const samplesPerGroup = 6;
+  const offset = holdout ? 6 : 0;
   const results = await Promise.all(groups.map(async (group) => {
     const params = new URLSearchParams({
-      dataset, config: group, split: "test", offset: "0", length: String(samplesPerGroup),
+      dataset, config: group, split: "test", offset: String(offset), length: String(samplesPerGroup),
     });
     const response = await fetchPublic(`https://datasets-server.huggingface.co/rows?${params}`);
     const { rows } = await response.json();
     if (!Array.isArray(rows) || rows.length !== samplesPerGroup) throw new Error(`Missing rows for ${group}`);
     return rows.map(({ row_idx: index, row }, position) => {
-      if (index !== position || typeof row?.audio?.[0]?.src !== "string" || typeof row.text !== "string") {
+      if (index !== offset + position || typeof row?.audio?.[0]?.src !== "string" || typeof row.text !== "string") {
         throw new Error(`Unexpected row in ${group}: ${position}`);
       }
       const id = `${group}-${index}`;
@@ -49,18 +50,25 @@ async function prepare(outputDir) {
       parakeet: { engine: "parakeet" },
     },
   };
+  if (holdout) {
+    const vocabulary = "pilot-vocabulary.json";
+    const terms = ["Афина", "Джой", "Салют", "АПЛ", "Манчестер Юнайтед", "Тоттенхэм", "Григорий Р", "Ильвир"];
+    await writeFile(join(outputDir, vocabulary), JSON.stringify({ terms }));
+    recipe.systems.mediumVocabulary = { ...recipe.systems.medium, vocabulary };
+  }
   const file = join(outputDir, "recipe.json");
   await writeFile(file, JSON.stringify(recipe, null, 2));
   console.log(file);
 }
 
 const args = process.argv.slice(2);
-if (args.length !== 1 || args[0] === "--help") {
-  console.log("Usage: node scripts/prepare-golos-pilot.mjs <new-output-directory>");
+const holdout = args[1] === "--holdout";
+if ((args.length !== 1 && !(args.length === 2 && holdout)) || args[0] === "--help") {
+  console.log("Usage: node scripts/prepare-golos-pilot.mjs <new-output-directory> [--holdout]");
   process.exitCode = args[0] === "--help" ? 0 : 1;
 } else {
   try {
-    await prepare(resolve(args[0]));
+    await prepare(resolve(args[0]), holdout);
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
