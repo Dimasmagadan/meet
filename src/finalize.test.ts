@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildBaseResults, mergeRecoveryEntries, runDiarizationStep, runMicDiarizationStep, applyLabelOverridesToTalkTime, filterStoredEntriesByAudio, finalizeSession, deriveMicSegmented, createDebouncedProgressWriter, warnSysChannelDead, type MicDiarizationRecord } from "./finalize.js";
+import { buildBaseResults, mergeRecoveryEntries, runDiarizationStep, runMicDiarizationStep, applyLabelOverridesToTalkTime, filterStoredEntriesByAudio, finalizeSession, deriveMicSegmented, createDebouncedProgressWriter, warnSysChannelDead, dropSplitMicEcho, type MicDiarizationRecord } from "./finalize.js";
+import type { CaptureTiming } from "./capture-timing.js";
 import { entriesFromSession, formatRecordingTimestamp } from "./assembler.js";
 import { computeTalkTime } from "./talk-time.js";
 import { setSessionsDirForTest } from "./locks.js";
@@ -743,6 +744,148 @@ test("finalize puts the empty-system-channel notice at the top of the transcript
     else process.env.HOME = savedHome;
     rmSync(dir, { recursive: true, force: true });
     rmSync(meetingDir, { recursive: true, force: true });
+    rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("dropSplitMicEcho", async (t) => {
+  const session = { startedAt: "2026-05-13T14:30:00.000Z", chunkDurationSeconds: 30 };
+  const timing: CaptureTiming = new Map(); // no anchors: the nominal chunk clock
+  const sysLine: TranscriptEntry = {
+    source: "sys", chunkIndex: 1, timestamp: "14:30:03", speaker: "Speaker 1",
+    text: "Это надолго и надёжно. Может быть навсегда. Сейчас придёт доктор. Уходи отсюда, Артан.",
+    chunkSpan: { fromMs: 3000, toMs: 12000 },
+  };
+  const bleedCopy: TranscriptEntry = {
+    source: "mic", chunkIndex: 1, timestamp: "14:30:07", speaker: "Speaker 1",
+    text: "Сейчас придёт доктор. Уходи отсюда, Артан.", chunkSpan: { fromMs: 7000, toMs: 11000 },
+  };
+
+  await t.test("drops a short relabelled copy, which the final pass keeps as a possible reply", () => {
+    assert.deepStrictEqual(dropSplitMicEcho([sysLine, bleedCopy], session, timing, 0.75), { entries: [sysLine], dropped: 1 });
+  });
+
+  await t.test("drops a long relabelled copy on coverage, as the final pass would", () => {
+    const longCopy = { ...bleedCopy, text: "Это надолго и надёжно. Может быть навсегда. Сейчас придёт доктор.", chunkSpan: { fromMs: 3000, toMs: 10000 } };
+    assert.deepStrictEqual(dropSplitMicEcho([sysLine, longCopy], session, timing, 0.75), { entries: [sysLine], dropped: 1 });
+  });
+
+  await t.test("keeps the same words under Me: that is the user answering", () => {
+    const entries = [sysLine, { ...bleedCopy, speaker: "Me" }];
+    assert.deepStrictEqual(dropSplitMicEcho(entries, session, timing, 0.75), { entries, dropped: 0 });
+  });
+
+  await t.test("keeps a relabelled entry that says something the system channel did not", () => {
+    const entries = [sysLine, { ...bleedCopy, text: "Спрошу у Наташи насчёт дедлайна" }];
+    assert.deepStrictEqual(dropSplitMicEcho(entries, session, timing, 0.75), { entries, dropped: 0 });
+  });
+
+  await t.test("keeps entries the split could not place and copies it cannot time", () => {
+    const unknown = { ...bleedCopy, speaker: "Unknown" };
+    const unlabeled: TranscriptEntry = { source: "mic", chunkIndex: 1, timestamp: "14:30:07", text: bleedCopy.text };
+    const untimed: TranscriptEntry = { ...bleedCopy, chunkSpan: undefined };
+    const entries = [sysLine, unknown, unlabeled, untimed];
+    assert.deepStrictEqual(dropSplitMicEcho(entries, session, timing, 0.75), { entries, dropped: 0 });
+  });
+
+  await t.test("compares on the capture clock: the same words far apart in time are not echo", () => {
+    const entries = [sysLine, { ...bleedCopy, chunkSpan: { fromMs: 25_000, toMs: 29_000 } }];
+    assert.deepStrictEqual(dropSplitMicEcho(entries, session, timing, 0.75), { entries, dropped: 0 });
+  });
+});
+
+// Regression (2026-12-25_21-30): the user stayed silent, the mic split
+// relabelled a short bleed copy to the system speaker, attribution is skipped
+// after a split, and the copy stayed as a second "Speaker 1" line repeating
+// what the first one ended with.
+test("finalize drops a relabelled short mic copy that echoes the system channel", async () => {
+  const savedHome = process.env.HOME;
+  const tempHome = mkdtempSync(join(tmpdir(), "meet-finalize-home-"));
+  process.env.HOME = tempHome;
+  try {
+    const dir = join(tempHome, "session");
+    const meetingDir = join(tempHome, "meeting");
+    mkdirSync(dir);
+    mkdirSync(meetingDir);
+    mkdirSync(join(tempHome, ".meet"));
+    const finalModelPath = join(tempHome, "model.bin");
+    writeFileSync(finalModelPath, "");
+    const whisperBin = join(tempHome, "whisper");
+    const sysText = "Это надолго и надёжно. Может быть навсегда. Сейчас придёт доктор. Уходи отсюда, Артан.";
+    const micText = "Сейчас придёт доктор. Уходи отсюда, Артан.";
+    writeFileSync(whisperBin, `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-of" ]; then
+    case "$2" in
+      */mic-001) echo '{"transcription":[{"text":"${micText}","offsets":{"from":7000,"to":11000}}]}' > "$2.json" ;;
+      */sys-001) echo '{"transcription":[{"text":"${sysText}","offsets":{"from":3000,"to":12000}}]}' > "$2.json" ;;
+      *) echo '{"transcription":[]}' > "$2.json" ;;
+    esac
+    exit
+  fi
+  shift
+done
+`, { mode: 0o755 });
+    // The narrator's voiceprint on both channels; the enrolled user is far from it.
+    const narrator = new Array<number>(256).fill(1 / 16);
+    const enrolled = new Array<number>(256).fill(0);
+    enrolled[0] = 1;
+    const analysisBin = join(tempHome, "AudioAnalysis");
+    const diarize = (segments: Array<{ start: number; end: number; speaker: string }>) => (
+      `#!/bin/sh\ncase "$3" in\n  *sys-concat.wav) printf '%s\\n' '${JSON.stringify({ segments, embeddings: { "1": narrator } })}' ;;\n  *) printf '%s\\n' '${JSON.stringify({ segments: [{ start: 7, end: 11, speaker: "1" }], embeddings: { "1": narrator } })}' ;;\nesac\n`
+    );
+    writeFileSync(analysisBin, diarize([{ start: 3, end: 12, speaker: "1" }]), { mode: 0o755 });
+    const speakerRegistryPath = join(tempHome, "registry.json");
+    writeFileSync(speakerRegistryPath, JSON.stringify({
+      version: 1,
+      speakers: [{ id: "self", name: null, embedding: enrolled, backend: "diarizer-manager", createdAt: "x", sourceMeetingId: "m0", matchCount: 0, isSelf: true }],
+    }));
+    writeFileSync(join(tempHome, ".meet", "config.json"), JSON.stringify({
+      whisperBin, finalModelPath, analysisBin, speakerRegistryPath,
+      finalRetranscribe: true, silenceGate: false, normalizeForWhisper: false,
+      gateHeavyPasses: false, lowerProcessPriority: false, keepLiveTranscript: false,
+      diarizationEnabled: true, micDiarizationEnabled: true, speakerRegistryEnabled: true,
+      parakeetComparePass: false, sysChannelNotify: false,
+    }));
+
+    const wav = makeSineWav(440, 320000, 16000, 0.5);
+    writeFileSync(join(dir, "mic-001.wav"), wav);
+    writeFileSync(join(dir, "sys-001.wav"), wav);
+    const records: EntryRecord[] = [
+      { source: "mic", index: 1, timestamp: "14:30:00", text: micText, rmsDb: -30 },
+      { source: "sys", index: 1, timestamp: "14:30:00", text: sysText, rmsDb: -30 },
+    ];
+    await writeAtomic(join(dir, "entries.jsonl"), records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const session: Session = {
+      id: "test-split-echo", title: "Split Echo", mode: "full",
+      startedAt: "2026-05-13T14:30:00.000Z", chunkDurationSeconds: 30,
+      sessionDir: dir, outputFile: join(meetingDir, "transcript.md"), capturePid: null, status: "stopped",
+      processedChunks: [
+        { source: "mic", index: 1, wav: "mic-001.wav", status: "done" },
+        { source: "sys", index: 1, wav: "sys-001.wav", status: "done" },
+      ],
+      lastError: null, autoStopReason: null, latestProcessedOffsetSeconds: 0,
+      lastMeaningfulTextAtOffsetSeconds: null, hasMeaningfulText: true, tags: [],
+    };
+    await writeAtomic(join(dir, "session.json"), JSON.stringify(session, null, 2));
+    setSessionsDirForTest(dir);
+
+    const result = await finalizeSession(dir, { foreground: true, pauseForActiveRecording: false });
+
+    assert.deepStrictEqual(
+      result.entries.map(({ source, speaker, text }) => [source, speaker, text]),
+      [["sys", "Speaker 1", sysText]],
+      `the bleed copy must not survive as a second line; warnings: ${JSON.stringify(result.warnings)}`,
+    );
+    const speakersRecord = JSON.parse(readFileSync(join(meetingDir, "speakers.json"), "utf-8")) as { micDiarization: MicDiarizationRecord };
+    assert.equal(speakersRecord.micDiarization.outcome, "split");
+    assert.equal(speakersRecord.micDiarization.echoDropped, 1);
+    const transcript = readFileSync(join(meetingDir, "transcript.md"), "utf-8");
+    assert.equal(transcript.split("\n").filter((line) => line.startsWith("**[")).length, 1);
+  } finally {
+    setSessionsDirForTest(null);
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
     rmSync(tempHome, { recursive: true, force: true });
   }
 });

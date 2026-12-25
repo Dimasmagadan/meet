@@ -334,6 +334,22 @@ describe("filterEntries", () => {
     assert.deepStrictEqual(filterEntries([mic, sys], config)[0].segments, [reply]);
   });
 
+  // The mic split (dropSplitMicEcho, finalize.ts) only judges entries it has
+  // already given to another speaker: none of them is the user answering, so
+  // there a short copy is bleed as soon as it sits inside a system segment.
+  it("judges a short copy by containment when the mic split gave it to another speaker", () => {
+    const sysSegment = { fromMs: 0, toMs: 6000, text: "Это надолго и надёжно, может быть навсегда, сейчас придёт доктор, уходи отсюда" };
+    const bleed = { fromMs: 3000, toMs: 5500, text: "сейчас придет доктор, уходи отсюда" };
+    const stray = { fromMs: 3000, toMs: 5500, text: "я завтра приду позже" };
+    const reordered = { fromMs: 3000, toMs: 5500, text: "уходи отсюда, сейчас придет доктор" };
+
+    assert.equal(hasTimedCounterpart(bleed, [sysSegment]), false);
+    assert.equal(hasTimedCounterpart(bleed, [sysSegment], undefined, { shortCopies: "contained" }), true);
+    assert.equal(hasTimedCounterpart(bleed, [sysSegment], undefined, { shortCopies: "exact" }), false);
+    assert.equal(hasTimedCounterpart(stray, [sysSegment], undefined, { shortCopies: "contained" }), false);
+    assert.equal(hasTimedCounterpart(reordered, [sysSegment], undefined, { shortCopies: "contained" }), false);
+  });
+
   it("drops mic acknowledgement during sys speech", () => {
     const results = [
       makeResult("sys", 1, "Нам нужно сделать презентацию к пятнице"),

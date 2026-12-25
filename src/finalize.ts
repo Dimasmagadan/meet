@@ -9,7 +9,7 @@ import { copyLiveTranscript, runFinalPass } from "./final-pass.js";
 import { entriesFromSession, compareRecordedEntries, mergeAdjacentSegments, rewriteMarkdown, parseTranscriptEntries, transcriptEntriesToMap } from "./assembler.js";
 import { acquireFinalizerLock, releaseFinalizerLock, isActiveRecording, acquireGlobalFinalPassLock, releaseGlobalFinalPassLock, readGlobalFinalPassLock, acquireRegistryLock, releaseRegistryLock } from "./locks.js";
 import { analyzeWavFileWithSamples, passesSilenceGate } from "./audio-metrics.js";
-import { applyCaptureTiming, readCaptureTiming, type CaptureTiming } from "./capture-timing.js";
+import { applyCaptureTiming, readCaptureTiming, projectSpeechToCaptureTime, type CaptureTiming } from "./capture-timing.js";
 import { readEntryRecords } from "./entries-store.js";
 import { concatSysChunks, concatMicChunks, runDiarizer, assignSpeakers, assignLabeledSpeakers, relabelSegments, cleanupSysConcat, cleanupMicConcat, buildSpeakerLabelMap, buildEmbeddingsByLabel, computeChunkOffsets, mergeMicClustersWithSys, type DiarSegment, type ChunkOffset } from "./diarization.js";
 import { runDiarizationAbPass } from "./diarization-ab.js";
@@ -22,6 +22,8 @@ import { appendPostFinalizeNote } from "./summary.js";
 import { runOpencodeIndex } from "./opencode.js";
 import { makeDeadline, throttleHold, type PressureSensor } from "./system-monitor.js";
 import { sendPlainNotification } from "./attention.js";
+import { timedEchoMatcher, type SpeechProjection } from "./filters.js";
+import type { WhisperSegment } from "./whisper-segments.js";
 import { loadRegistry, saveRegistry, applyRegistryToSpeakers, appendMatchesLog, matchesLogPath, matchSelf, selfScore, type SpeakerBackend } from "./speaker-registry.js";
 
 // Re-applies the registry's display-name overrides to the Talk Time footer
@@ -530,6 +532,8 @@ export interface MicDiarizationRecord {
   selfThreshold: number;
   farBelow: number;
   clusters: Array<{ id: string; seconds: number; selfScore: number | null; label?: string }>;
+  // Relabelled mic entries dropSplitMicEcho removed as echo of system speech.
+  echoDropped?: number;
 }
 
 function recordMicDiarization(
@@ -827,6 +831,41 @@ export async function runMicDiarizationStep(
     warn(`Mic diarization failed: ${message}, keeping Me labels`);
     return none;
   }
+}
+
+// The mic split relabelled a cluster to another speaker: by voice its entries
+// are bleed, so the short-reply leeway of the final pass no longer applies
+// (filters.ts keeps a short copy that merely sits inside a longer system
+// utterance, because it may be the user answering). Echo attribution used to
+// make that call and is skipped after a split — without this, the copy stays
+// as a duplicate "Speaker N" line. Only relabelled, timed mic entries are
+// judged; "Me", "Unknown" and unstimed ones pass through.
+export function dropSplitMicEcho(
+  entries: TranscriptEntry[],
+  session: Pick<Session, "startedAt" | "chunkDurationSeconds">,
+  captureTiming: CaptureTiming,
+  coverageThreshold: number,
+): { entries: TranscriptEntry[]; dropped: number } {
+  const sysByIndex = new Map<number, WhisperSegment[]>();
+  for (const entry of entries) {
+    if (entry.source !== "sys" || !entry.chunkSpan) continue;
+    const segments = sysByIndex.get(entry.chunkIndex) ?? [];
+    segments.push({ ...entry.chunkSpan, text: entry.text });
+    sysByIndex.set(entry.chunkIndex, segments);
+  }
+  const project: SpeechProjection = (source, index, segment) => (
+    projectSpeechToCaptureTime(session, captureTiming, source, index, segment)
+  );
+  const hasSysEcho = timedEchoMatcher(sysByIndex, "sys", project, coverageThreshold, { shortCopies: "contained" });
+
+  let dropped = 0;
+  const kept = entries.filter((entry) => {
+    if (entry.source !== "mic" || !entry.chunkSpan || !entry.speaker || entry.speaker === "Me" || entry.speaker === "Unknown") return true;
+    if (!hasSysEcho(entry.chunkIndex, { ...entry.chunkSpan, text: entry.text })) return true;
+    dropped++;
+    return false;
+  });
+  return { entries: dropped === 0 ? entries : kept, dropped };
 }
 
 // Re-diarizes sys-concat.wav with the offline VBx pipeline for a measured A/B
@@ -1142,6 +1181,16 @@ export async function finalizeSession(
 
         const micOutcome = await runMicDiarizationStep(session, config, entries, segments, embeddingsByLabel, speakersRecord, warn, log, undefined, captureTiming);
         entries = micOutcome.entries;
+
+        if (micOutcome.micDiarSegments.length > 0) {
+          const afterEcho = dropSplitMicEcho(entries, session, captureTiming, config.micEchoCoverageThreshold);
+          entries = afterEcho.entries;
+          if (afterEcho.dropped > 0) {
+            const record = speakersRecord.micDiarization as MicDiarizationRecord | undefined;
+            if (record) record.echoDropped = afterEcho.dropped;
+            log(`Mic split: dropped ${afterEcho.dropped} relabelled mic ${afterEcho.dropped === 1 ? "entry" : "entries"} as echo of system speech`);
+          }
+        }
 
         // Mic-channel echo attribution: no-headset calls leak the remote party
         // into the mic where P1/P2 text/echoFraction filtering can miss it.

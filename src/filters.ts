@@ -147,10 +147,20 @@ function timedEchoCoverage(tokens: string[], counterpartTokens: string[]): numbe
   return lcs[0][0] / tokens.length;
 }
 
+export interface TimedCounterpartOptions {
+  // How a copy under MIN_FUZZY_ECHO_TOKENS is judged. "exact" (default): it
+  // must equal one nearby segment — a short reply is as likely the user
+  // answering as bleed. "contained": it only has to sit inside one nearby
+  // segment, for copies the mic split already gave to another speaker —
+  // nothing of theirs is a reply from the user.
+  shortCopies?: "exact" | "contained";
+}
+
 export function hasTimedCounterpart(
   segment: WhisperSegment,
   counterparts: WhisperSegment[],
   coverageThreshold = DEFAULT_COVERAGE_THRESHOLD,
+  options?: TimedCounterpartOptions,
 ): boolean {
   const tokens = tokenize(segment.text);
   if (tokens.length === 0) return false;
@@ -162,6 +172,9 @@ export function hasTimedCounterpart(
 
   const otherTokens = nearby.flatMap(({ text }) => tokenize(text));
   if (tokens.length < MIN_FUZZY_ECHO_TOKENS) {
+    if (options?.shortCopies === "contained") {
+      return nearby.some((other) => timedEchoCoverage(tokens, tokenize(other.text)) === 1);
+    }
     const text = tokens.join(" ");
     return nearby.some((other) => tokenize(other.text).join(" ") === text);
   }
@@ -196,15 +209,18 @@ export function timedEchoMatcher(
   counterpartSource: "mic" | "sys",
   project?: SpeechProjection,
   coverageThreshold = DEFAULT_COVERAGE_THRESHOLD,
+  options?: TimedCounterpartOptions,
 ): (index: number, segment: WhisperSegment) => boolean {
   const ownSource = counterpartSource === "sys" ? "mic" : "sys";
-  if (!project) return (index, segment) => hasTimedCounterpart(segment, counterparts.get(index) ?? [], coverageThreshold);
+  if (!project) {
+    return (index, segment) => hasTimedCounterpart(segment, counterparts.get(index) ?? [], coverageThreshold, options);
+  }
 
   const timeline = [...counterparts].flatMap(([index, segments]) =>
     segments.flatMap((segment) => project(counterpartSource, index, segment) ?? []));
   return (index, segment) => {
     const own = project(ownSource, index, segment);
-    return own !== undefined && hasTimedCounterpart(own, timeline, coverageThreshold);
+    return own !== undefined && hasTimedCounterpart(own, timeline, coverageThreshold, options);
   };
 }
 
