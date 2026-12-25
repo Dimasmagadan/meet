@@ -108,7 +108,10 @@ function skipIfNotDarwin(t: TestContext): boolean {
 describe("getSystemPressure", () => {
   it("returns non-overloaded when load and memory are healthy", async (t) => {
     if (skipIfNotDarwin(t)) return;
-    const p = await getSystemPressure({ cpuThresholdLoad: 100, memThresholdMb: 0 });
+    // Thresholds no real reading can cross. "Load 100" was not one: GitHub's
+    // macOS runners reported a 1-min loadavg above it in both runs of
+    // 2026-12-25 (Release 51832556508, CI 51832552548).
+    const p = await getSystemPressure({ cpuThresholdLoad: Infinity, memThresholdMb: -1 });
     assert.strictEqual(p.overloaded, false);
     assert.strictEqual(p.reason, null);
     assert.ok(p.cpuCores >= 1);
